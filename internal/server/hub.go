@@ -207,6 +207,11 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return nil
 	}
+	// Close frames are sent on the policy paths below; on every other
+	// return (a runner gone without a close frame, a failed write) nothing
+	// else closes the hijacked connection, and it leaks with its
+	// compression state.
+	defer ws.CloseNow()
 	ws.SetReadLimit(64 << 20)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
