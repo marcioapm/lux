@@ -59,11 +59,21 @@ func (s *Server) aliveEvery() time.Duration {
 // aliveGap is the longest luxd may go without recording itself alive
 // before the time counts as a gap: two records missed, a third of the
 // lease. A shorter outage gets no allowance: a runner's Hello renews the
-// leases of the placements it reports (reconcileHostPlacements). With
-// heartbeats on time a lease has two thirds left when luxd stops; the
-// outage takes under a third (else it is a gap) and the runner's next
-// reconnect at most MaxReconnectWait (a third of the default lease)
-// after luxd is back. Heartbeats alone did not suffice (2026-12-08: a
+// leases of the placements it reports (reconcileHostPlacements), and the
+// runner heartbeats on its Welcome. With the default 30 s lease: a lease
+// renewed on time (every 10 s) has ≥ ~20 s left when luxd stops, less the
+// heartbeat's ack latency. The dropped connection had been welcomed, so
+// the runner's dial backoff starts over (conn.go, dialBackoff): attempts
+// ≈0.5/1.5/3.5/7.5/15.5 s after the drop, ≤0.6/1.8/4.2/9.0/18.6 s with
+// jitter. An outage under aliveGap (10 s) ends by the 15.5 s attempt
+// (18.6 s at worst), ~1.4 s inside the lease at worst and ~4.5 s
+// nominally, less dial, Hello and transaction latency. This assumes
+// dials to a luxd that is down are refused at once (a restart on the same
+// address); a blackholed dial (luxd's machine gone, a load balancer
+// dropping packets) is bounded by MaxReconnectWait and can delay the Hello
+// by up to that much more, past the lease; and that the backoff was not
+// already started over in the MaxReconnectWait before the drop (a second
+// restart within 10 s). Heartbeats alone did not suffice (2026-12-08: a
 // runner back 8.5 s after a 6 s restart lost its placements, its next
 // heartbeat an interval after the one that timed out while luxd was down).
 // Every luxd should share LUX_LEASE and LUX_TICK, or they judge gaps
