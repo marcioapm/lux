@@ -207,6 +207,10 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return nil
 	}
+	// The library closes the connection only on a close frame or a context
+	// cancelled mid-read/write: a runner gone without a close frame would
+	// leak it, and its compression state.
+	defer ws.CloseNow()
 	ws.SetReadLimit(64 << 20)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
