@@ -25,6 +25,7 @@ func promptly(t *testing.T, what string, fn func()) {
 // while the old one's close is still in progress. The old runner is still
 // told it was replaced.
 func TestRunnerReplaceDoesNotHoldHub(t *testing.T) {
+	t.Parallel()
 	s := testServer(t)
 	url, token, _ := runnerWSServer(t, s)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second) // a watchdog
@@ -74,6 +75,7 @@ func TestRunnerReplaceDoesNotHoldHub(t *testing.T) {
 // Shutdown closes runners' connections outside the hub lock and all at
 // once: runners that no longer read hold neither the hub nor each other.
 func TestHubCloseAllDoesNotHoldHub(t *testing.T) {
+	t.Parallel()
 	s := testServer(t)
 	url, token, tl := runnerWSServer(t, s)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second) // a watchdog
@@ -98,4 +100,37 @@ func TestHubCloseAllDoesNotHoldHub(t *testing.T) {
 		t.Fatalf("closeAll took %s: it closed one connection at a time", took.Round(time.Millisecond))
 	}
 	requireAllClosed(t, tl, func(i int) string { return hosts[i] })
+}
+
+// closeAll returns when its context ends, closes still waiting on peers
+// that no longer read: shutdown is not held past its deadline.
+func TestHubCloseAllBoundedByContext(t *testing.T) {
+	t.Parallel()
+	s := testServer(t)
+	url, token, tl := runnerWSServer(t, s)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second) // a watchdog
+	defer cancel()
+	var hosts []string
+	for _, name := range []string{"h1", "h2"} {
+		ws, _, id := dialRunner(t, ctx, url, token, name)
+		defer ws.CloseNow() // reads nothing: luxd's close frames go unanswered
+		waitConn(t, s, id, nil)
+		hosts = append(hosts, id)
+	}
+	sctx, scancel := context.WithTimeout(ctx, time.Second)
+	defer scancel()
+	start := time.Now()
+	s.hub.closeAll(sctx)
+	// Each close waits out its handshake (about 5 s).
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("closeAll took %s with a 1 s context", took.Round(time.Millisecond))
+	}
+	// The closes go on without it, and end.
+	for i, c := range tl.accepted() {
+		select {
+		case <-c.closed:
+		case <-time.After(15 * time.Second):
+			t.Fatalf("%s's connection was never closed", hosts[i])
+		}
+	}
 }

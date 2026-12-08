@@ -16,6 +16,7 @@ import (
 // connected, and the fds hold at least both ends of each (this test's
 // process is the runners too).
 func TestControlSamplesRunnerSockets(t *testing.T) {
+	t.Parallel()
 	s := testServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second) // a watchdog
 	defer cancel()
@@ -29,27 +30,34 @@ func TestControlSamplesRunnerSockets(t *testing.T) {
 	for i := range n {
 		ws, _, id := dialRunner(t, ctx, wsURL, token, "h"+string(rune('1'+i)))
 		defer ws.CloseNow()
+		// It reads, as a runner does: luxd's close handshake is answered.
+		go func() {
+			for {
+				if _, _, err := ws.Read(ctx); err != nil {
+					return
+				}
+			}
+		}()
 		waitConn(t, s, id, nil)
 		hosts = append(hosts, id)
 	}
-	sample := func() (fds int64) {
+	sample := func() {
 		t.Helper()
 		if err := s.sampleSystem(ctx); err != nil {
 			t.Fatal(err)
 		}
-		fds, err := hoststat.OpenFDs()
-		if err != nil {
-			t.Fatalf("this test needs /proc/self/fd: %v", err)
-		}
-		return fds
 	}
-	fds := sample()
+	if _, err := hoststat.OpenFDs(); err != nil {
+		t.Fatalf("this test needs /proc/self/fd: %v", err)
+	}
+	sample()
+	first := time.Now()
 	// One runner leaves: the next sample has one socket fewer. Samples are
 	// a second apart at least: `at` is the transaction's start, and the
 	// read below tells them apart by it.
 	s.hub.Disconnect(hosts[0])
 	waitGone(t, s, hosts[0])
-	time.Sleep(time.Second)
+	time.Sleep(time.Until(first.Add(time.Second)))
 	sample()
 
 	q := url.Values{"res": {"0"}, "from": {time.Now().Add(-time.Hour).Format(time.RFC3339Nano)},
@@ -64,15 +72,16 @@ func TestControlSamplesRunnerSockets(t *testing.T) {
 			t.Fatalf("sample %d: runnerSockets %v, want %d", i, derefInt(got[i].RunnerSockets), want)
 		}
 	}
-	// Both ends of each runner's connection are this process's; the rest
-	// (Postgres connections, the listener) come and go a little.
-	if f := got[0].OpenFDs; f == nil || *f < 2*n || *f > fds+20 || *f < fds-20 {
-		t.Fatalf("openFds %s, want at least %d and near the %d read just after", fmtPtr(f), 2*n, fds)
+	// Both ends of each runner's connection are this process's (the rest,
+	// Postgres connections and listeners, come and go with other tests).
+	if f := got[0].OpenFDs; f == nil || *f < 2*n {
+		t.Fatalf("openFds %s, want at least %d", fmtPtr(f), 2*n)
 	}
 }
 
 // A rollup keeps the bucket's mean of each: they are levels.
 func TestControlRunnerSocketsRollup(t *testing.T) {
+	t.Parallel()
 	s := testServer(t)
 	ctx := context.Background()
 	opKey := ids.Secret("luxk")
@@ -82,7 +91,7 @@ func TestControlRunnerSocketsRollup(t *testing.T) {
 	for i, p := range []struct {
 		fds     int64
 		sockets int
-	}{{100, 3}, {120, 4}} {
+	}{{100, 2}, {120, 5}} {
 		at := hour.Add(time.Duration(10+20*i) * time.Second)
 		execSQL(t, s, ctx, `INSERT INTO system_samples (tenant_id, res, at) VALUES ('', 0, $1)`, at)
 		execSQL(t, s, ctx, `INSERT INTO control_samples (instance, hostname, res, at, luxd_fds, runner_sockets, `+procCols+`)
@@ -98,6 +107,6 @@ func TestControlRunnerSocketsRollup(t *testing.T) {
 	}
 	sm := ctl.Luxd[0].Samples[0]
 	if sm.OpenFDs == nil || *sm.OpenFDs != 110 || sm.RunnerSockets == nil || *sm.RunnerSockets != 4 {
-		t.Fatalf("minute: openFds %s runnerSockets %v, want 110 and 4 (3.5 rounded)", fmtPtr(sm.OpenFDs), derefInt(sm.RunnerSockets))
+		t.Fatalf("minute: openFds %s runnerSockets %v, want 110 and 4 (3.5 rounded, not the max 5)", fmtPtr(sm.OpenFDs), derefInt(sm.RunnerSockets))
 	}
 }
