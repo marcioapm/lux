@@ -1568,11 +1568,19 @@ components:
           description: Go heap objects, live or not yet swept.
           format: int64
           type: integer
+        openFds:
+          description: "File descriptors luxd holds open (Linux only): growing away from runnerSockets is a leak."
+          format: int64
+          type: integer
         peakRssBytes:
           description: "The highest RSS since the previous sample (a rollup: in its interval)."
           format: int64
           type: integer
         rssBytes:
+          format: int64
+          type: integer
+        runnerSockets:
+          description: Runner WebSockets connected to this luxd.
           format: int64
           type: integer
         started:

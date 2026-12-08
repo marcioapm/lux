@@ -1039,7 +1039,16 @@ export interface LuxdSeries {
   instance: string;
   /** The machine it runs on. */
   hostname: string;
-  samples: (ProcessSample & { at: string })[];
+  samples: LuxdSample[];
+}
+
+/** A luxd sample: its process, and the sockets it holds. */
+export interface LuxdSample extends ProcessSample {
+  at: string;
+  /** File descriptors luxd holds open (Linux only): growing away from runnerSockets is a leak. Absent from older luxd. */
+  openFds?: number;
+  /** Runner WebSockets connected to this luxd. Absent from older luxd. */
+  runnerSockets?: number;
 }
 
 /** One of lux's own processes: luxd, or a host's runner (not the podman and conmon processes it starts). */

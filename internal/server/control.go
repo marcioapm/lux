@@ -30,6 +30,11 @@ type controlHost struct {
 	dbConns    *int
 	disks      []controlDisk
 	luxd       *proto.ProcessUsage
+	// luxdFDs: luxd's open file descriptors (nil off Linux), beside the
+	// runner WebSockets its hub holds: sockets leaked show as the first
+	// growing away from the second.
+	luxdFDs       *int64
+	runnerSockets *int
 }
 
 type controlDisk struct {
@@ -71,6 +76,13 @@ func (s *Server) readControlHost(ctx context.Context) controlHost {
 	if p, err := s.proc.Read(); err == nil {
 		c.luxd = p
 	}
+	if n, err := hoststat.OpenFDs(); err == nil {
+		c.luxdFDs = &n
+	}
+	s.hub.mu.Lock()
+	sockets := len(s.hub.conns)
+	s.hub.mu.Unlock()
+	c.runnerSockets = &sockets
 	s.diskMu.Lock()
 	defer s.diskMu.Unlock()
 	for _, p := range s.cfg.DiskPaths {
@@ -104,7 +116,8 @@ func (s *Server) postgresFigures(ctx context.Context) (size int64, conns int, er
 func (s *Server) sampleControl(ctx context.Context, tx pgx.Tx, c controlHost) (stored bool, err error) {
 	instance := s.id
 	tag, err := tx.Exec(ctx, insertControlSample,
-		append([]any{instance, s.hostname, c.cpuSeconds, c.cpus, c.memUsed, c.memTotal, c.dbBytes, c.dbConns}, procValues(c.luxd)...)...)
+		append([]any{instance, s.hostname, c.cpuSeconds, c.cpus, c.memUsed, c.memTotal, c.dbBytes, c.dbConns, c.luxdFDs, c.runnerSockets},
+			procValues(c.luxd)...)...)
 	if err != nil {
 		return false, fmt.Errorf("control sample: %w", err)
 	}
@@ -169,6 +182,8 @@ type LuxdSeries struct {
 type LuxdSample struct {
 	At time.Time `json:"at"`
 	ProcessSample
+	OpenFDs       *int64 `json:"openFds,omitempty" doc:"File descriptors luxd holds open (Linux only): growing away from runnerSockets is a leak."`
+	RunnerSockets *int   `json:"runnerSockets,omitempty" doc:"Runner WebSockets connected to this luxd."`
 }
 
 // An operator's ?tenant= view carries TenantID too, so it is excluded here.
@@ -179,7 +194,7 @@ func controlVisible(p Principal) bool { return p.Operator && p.TenantID == "" }
 // process's only its own samples.
 func readControl(ctx context.Context, tx pgx.Tx, res int, from, to time.Time) (*Control, error) {
 	rows, err := tx.Query(ctx, `SELECT c.instance, c.hostname, c.at, c.cpu_seconds, c.cpus, c.mem_bytes, c.mem_total,
-			c.db_bytes, c.db_connections,
+			c.db_bytes, c.db_connections, c.luxd_fds, c.runner_sockets,
 			coalesce((SELECT jsonb_agg(jsonb_build_object('path', d.path, 'usedBytes', d.used_bytes, 'freeBytes', d.free_bytes,
 				'totalBytes', d.total_bytes) ORDER BY d.path)
 				FROM `+controlDiskRollup.source(res, "c.at", "c.at")+` d WHERE d.instance = c.instance AND d.res = c.res AND d.at = c.at), '[]'),
@@ -198,8 +213,10 @@ func readControl(ctx context.Context, tx pgx.Tx, res int, from, to time.Time) (*
 	var pg PostgresPoint
 	var cpuS *float64
 	var proc procRow
+	var fds *int64
+	var sockets *int
 	_, err = pgx.ForEachRow(rows, append([]any{&instance, &host, &m.At, &cpuS, &m.CPUs, &m.MemoryBytes, &m.MemoryTotal,
-		&pg.Bytes, &pg.Connections, &m.Disks}, proc.dest()...), func() error {
+		&pg.Bytes, &pg.Connections, &fds, &sockets, &m.Disks}, proc.dest()...), func() error {
 		// Two luxd on one machine sample it at their own instants; the
 		// machine's series takes both.
 		if len(c.Machines) == 0 || c.Machines[len(c.Machines)-1].Hostname != host {
@@ -218,7 +235,7 @@ func readControl(ctx context.Context, tx pgx.Tx, res int, from, to time.Time) (*
 			c.Luxd = append(c.Luxd, LuxdSeries{Instance: instance, Hostname: host})
 		}
 		if p := proc.sample(luxdCPU[instance], m.At); p != nil {
-			c.Luxd[i].Samples = append(c.Luxd[i].Samples, LuxdSample{m.At, *p})
+			c.Luxd[i].Samples = append(c.Luxd[i].Samples, LuxdSample{m.At, *p, fds, sockets})
 		}
 		return nil
 	})
