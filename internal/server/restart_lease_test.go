@@ -1,0 +1,71 @@
+package server
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/marcioapm/lux/internal/proto"
+)
+
+// restartFixture is a host registered once, then running r1 at epoch 1
+// whose last renewal left leaseLeft of its lease, and a luxd that has just
+// restarted after an outage shorter than aliveGap: the previous luxd's
+// last alive record was 7 s before this one's, so no gap is recorded and
+// heardSQL grants no grace.
+func restartFixture(t *testing.T, s *Server, ctx context.Context, leaseLeft time.Duration) (tok *hostToken, hostID string) {
+	t.Helper()
+	tok = testHostToken(t, s, ctx)
+	hostID = hello(t, s, ctx, tok, "", "")
+	execSQL(t, s, ctx, `INSERT INTO tenants (id, name) VALUES ('t1', 't1')`)
+	execSQL(t, s, ctx, `INSERT INTO runs (id, tenant_id, spec, state, current_epoch) VALUES ('r1', 't1', '{}', 'running', 1)`)
+	execSQL(t, s, ctx, `INSERT INTO placements (id, tenant_id, run_id, host_id, epoch, state, lease_expires_at)
+		VALUES ('p1', 't1', 'r1', $1, 1, 'running', now() + $2::interval)`, hostID, interval(leaseLeft))
+	execSQL(t, s, ctx, `INSERT INTO luxd_alive (instance, at) VALUES ('luxd_old', now() - interval '7 seconds')`)
+	if gap, err := s.recordAlive(ctx); err != nil || gap != nil {
+		t.Fatalf("restart record: gap %v, err %v; want no gap (outage < aliveGap)", gap, err)
+	}
+	return tok, hostID
+}
+
+// elapse moves the fixture's clock forward by d: the lease and the host's
+// heartbeat age by d, and luxd records itself alive as it does every
+// aliveEvery (d is shorter than aliveGap, so no gap).
+func elapse(t *testing.T, s *Server, ctx context.Context, d time.Duration) {
+	t.Helper()
+	execSQL(t, s, ctx, `UPDATE placements SET lease_expires_at = lease_expires_at - $1::interval`, interval(d))
+	execSQL(t, s, ctx, `UPDATE hosts SET last_heartbeat = last_heartbeat - $1::interval`, interval(d))
+	execSQL(t, s, ctx, `UPDATE luxd_alive SET at = at - $1::interval`, interval(d))
+	if gap, err := s.recordAlive(ctx); err != nil || gap != nil {
+		t.Fatalf("record after %v: gap %v, err %v; want no gap", d, gap, err)
+	}
+}
+
+func p1State(t *testing.T, s *Server) (state, reason string) {
+	t.Helper()
+	systemScan(t, s, `SELECT state, coalesce(exit_reason, '') FROM placements WHERE id = 'p1'`, nil, &state, &reason)
+	return state, reason
+}
+
+// The 2026-12-08 17:13 restart: luxd was down ~6 s (no gap), the runner's
+// dial backoff brought it back 8.5 s after luxd started, with its live
+// placement in the Hello and 8 s left on the lease its last heartbeat
+// renewed. Its next heartbeat came a full interval after the one stuck
+// while luxd was down timed out, past the lease. The runner was back and
+// reported the placement live; the placement must not be lost.
+func TestRestartLateReconnectKeepsLease(t *testing.T) {
+	s := testServer(t)
+	ctx := context.Background()
+	tok, _ := restartFixture(t, s, ctx, 8*time.Second)
+
+	if _, err := s.registerHost(ctx, tok, proto.Hello{Name: "h1", ProtocolVersion: proto.Version, Arch: "arm64",
+		Live: []proto.LivePlacement{{RunID: "r1", Epoch: 1, State: "running"}}}); err != nil {
+		t.Fatal(err)
+	}
+	// 8.5 s later the reaper runs, before the runner's next heartbeat.
+	elapse(t, s, ctx, 8500*time.Millisecond)
+	reapHeartbeats(ctx, t, s)
+	if st, reason := p1State(t, s); st != "running" {
+		t.Fatalf("runner reconnected and reported r1 live, yet placement %q (%s); want running", st, reason)
+	}
+}
