@@ -58,8 +58,14 @@ func (s *Server) aliveEvery() time.Duration {
 
 // aliveGap is the longest luxd may go without recording itself alive
 // before the time counts as a gap: two records missed, a third of the
-// lease. A shorter outage needs no allowance: runners reconnect within a
-// second of a luxd that restarted, and renew within a heartbeat interval.
+// lease. A shorter outage gets no allowance: a runner's Hello renews the
+// leases of the placements it reports (reconcileHostPlacements). With
+// heartbeats on time a lease has two thirds left when luxd stops; the
+// outage takes under a third (else it is a gap) and the runner's next
+// reconnect at most MaxReconnectWait (a third of the default lease)
+// after luxd is back. Heartbeats alone did not suffice (2026-12-08: a
+// runner back 8.5 s after a 6 s restart lost its placements, its next
+// heartbeat an interval after the one that timed out while luxd was down).
 // Every luxd should share LUX_LEASE and LUX_TICK, or they judge gaps
 // differently.
 func (s *Server) aliveGap() time.Duration {

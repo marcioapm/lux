@@ -312,11 +312,33 @@ func (s *Server) reconcileHostPlacements(ctx context.Context, tx pgx.Tx, hostID 
 		have[lp.RunID] = lp.Epoch
 	}
 	var later laterEvents
+	var renew []string
+	var renewEpochs []int
 	for _, lp := range live {
-		if e, ok := have[lp.RunID]; ok && e == lp.Epoch || lp.State == "assigned" {
+		if e, ok := have[lp.RunID]; ok && e == lp.Epoch {
+			renew = append(renew, lp.RunID)
+			renewEpochs = append(renewEpochs, lp.Epoch)
+			continue
+		}
+		if lp.State == "assigned" {
 			continue
 		}
 		if err := s.placementLost(ctx, tx, lp.RunID, lp.Epoch, "runner restarted without the container", &later); err != nil {
+			return err
+		}
+	}
+	// A Hello listing a placement the host holds at its current epoch is
+	// as good as a heartbeat for its lease: the runner is back and running
+	// it. Without this a luxd restart shorter than aliveGap (no gap, no
+	// grace) loses placements whose runner reconnected late in its backoff
+	// and heartbeats only an interval later. Under the Run locks the reaper
+	// takes, so a reap cannot judge the lease from before this renewal.
+	if len(renew) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE placements p SET lease_expires_at = now() + $2::interval
+			FROM unnest($3::text[], $4::int[]) AS u(run_id, epoch)
+			WHERE p.run_id = u.run_id AND p.epoch = u.epoch AND p.host_id = $1
+			  AND p.state IN `+livePlacementStates,
+			hostID, interval(s.cfg.LeaseDuration), renew, renewEpochs); err != nil {
 			return err
 		}
 	}
