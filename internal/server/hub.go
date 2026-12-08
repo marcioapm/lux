@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -175,6 +177,19 @@ func (h *Hub) closeAll() {
 	}
 }
 
+// runnerSilence is how long luxd waits for a frame from a runner before
+// taking it for gone: two of its heartbeat intervals, as the runner
+// computes them from the lease luxd's Welcome says (a third of it, at
+// least a second; 30 s when it says none). luxd acks every heartbeat, and
+// the runner gives luxd the same two intervals (runner.conn.readLive).
+func runnerSilence(leaseSeconds float64) time.Duration {
+	lease := time.Duration(leaseSeconds * float64(time.Second))
+	if lease <= 0 {
+		lease = 30 * time.Second
+	}
+	return 2 * max(lease/3, time.Second)
+}
+
 // deliveryLoop re-checks pending messages periodically, so messages queued
 // by another luxd instance (or before a notify was possible) go out.
 func (h *Hub) deliveryLoop(ctx context.Context) {
@@ -292,9 +307,17 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 		}
 	}()
 
+	// A runner gone without a word (no FIN, no RST) is otherwise noticed
+	// only by TCP keepalive, minutes later, holding its hub slot and
+	// socket meanwhile. It heartbeats every third of the lease and luxd
+	// acks each, as the runner expects of luxd (runner.conn.readLive).
+	silence := runnerSilence(welcome.LeaseSeconds)
 	for {
 		var f proto.Frame
-		if err := readFrame(ctx, ws, &f); err != nil {
+		if silent, err := readFrameWithin(ctx, ws, &f, silence); err != nil {
+			if silent {
+				s.log.Warn("runner silent", "host", c.hostID, "for", silence)
+			}
 			return nil
 		}
 		switch f.Type {
@@ -327,6 +350,31 @@ func readFrame(ctx context.Context, ws *websocket.Conn, f *proto.Frame) error {
 		return err
 	}
 	return json.Unmarshal(data, f)
+}
+
+// readFrameWithin is readFrame, giving up (silent) if no message starts
+// within silence. Only the wait for a message is bounded: one already
+// arriving is read to its end however long it takes (a large diff on a
+// slow link), since a runner sends nothing else, heartbeats included,
+// until it is written. Giving up closes the connection (the library does
+// on a read's context ending).
+func readFrameWithin(ctx context.Context, ws *websocket.Conn, f *proto.Frame, silence time.Duration) (silent bool, err error) {
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var expired atomic.Bool
+	timer := time.AfterFunc(silence, func() { expired.Store(true); cancel() })
+	_, r, err := ws.Reader(rctx)
+	if !timer.Stop() && expired.Load() && ctx.Err() == nil {
+		return true, errors.New("runner silent")
+	}
+	if err != nil {
+		return false, err
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return false, err
+	}
+	return false, json.Unmarshal(data, f)
 }
 
 func writeFrame(ctx context.Context, ws *websocket.Conn, f proto.Frame) error {
