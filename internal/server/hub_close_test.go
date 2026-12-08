@@ -19,7 +19,7 @@ import (
 )
 
 // closeTrackingListener records every connection it accepts and whether
-// the server closed it.
+// luxd closed it.
 type closeTrackingListener struct {
 	net.Listener
 	mu    sync.Mutex
@@ -55,8 +55,8 @@ func (l *closeTrackingListener) accepted() []*closeTrackingConn {
 	return append([]*closeTrackingConn(nil), l.conns...)
 }
 
-// runnerWSServer serves s with a listener that tracks its connections, and
-// a pool and host token a runner can connect with.
+// runnerWSServer serves s on a closeTrackingListener, with a host token
+// for the runner route.
 func runnerWSServer(t *testing.T, s *Server) (url, token string, tl *closeTrackingListener) {
 	t.Helper()
 	namedPools(t, s, "default")
@@ -71,9 +71,8 @@ func runnerWSServer(t *testing.T, s *Server) (url, token string, tl *closeTracki
 	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/runner/v1/ws", token, tl
 }
 
-// dialRunner connects a runner named name and completes hello/welcome. It
-// returns the connection, the client's TCP connection under it, and the
-// host's id.
+// dialRunner connects runner name through hello/welcome, returning its
+// TCP connection too, and its host id.
 func dialRunner(t *testing.T, ctx context.Context, url, token, name string) (*websocket.Conn, *net.TCPConn, string) {
 	t.Helper()
 	var mu sync.Mutex
@@ -117,37 +116,21 @@ func dialRunner(t *testing.T, ctx context.Context, url, token, name string) (*we
 	}
 }
 
-// waitGone waits until the hub has no connection for hostID.
+// waitConn waits until the hub has a connection for hostID other than not.
+// luxd writes welcome before it registers the connection.
+func waitConn(t *testing.T, s *Server, hostID string, not *runnerConn) (c *runnerConn) {
+	t.Helper()
+	waitUntil(t, func() bool { c = s.hub.conn(hostID); return c != nil && c != not }, "host "+hostID+" registered")
+	return c
+}
+
 func waitGone(t *testing.T, s *Server, hostID string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for s.hub.conn(hostID) != nil {
-		if time.Now().After(deadline) {
-			t.Fatalf("host %s still connected", hostID)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitUntil(t, func() bool { return s.hub.conn(hostID) == nil }, "host "+hostID+" disconnected")
 }
 
-// waitConn waits until the hub has a connection for hostID other than not,
-// and returns it. luxd writes welcome before it registers the connection,
-// so a runner having its welcome does not mean the hub has it yet.
-func waitConn(t *testing.T, s *Server, hostID string, not *runnerConn) *runnerConn {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if c := s.hub.conn(hostID); c != nil && c != not {
-			return c
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("host %s: no new connection registered", hostID)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// requireAllClosed fails unless luxd closed every connection it accepted.
-// round names connection i in the failure message.
+// requireAllClosed fails unless luxd closed every connection it accepted;
+// round names connection i.
 func requireAllClosed(t *testing.T, tl *closeTrackingListener, round func(i int) string) {
 	t.Helper()
 	conns := tl.accepted()
@@ -169,10 +152,8 @@ func requireAllClosed(t *testing.T, tl *closeTrackingListener, round func(i int)
 	}
 }
 
-// A runner that vanishes without a WebSocket close frame (a spot
-// termination, a lost network: its TCP connection just ends) must not
-// leave luxd holding the socket and its compression state: once the runner
-// is disconnected, luxd has closed its side of the connection.
+// A runner gone without a close frame (spot termination, lost network)
+// must not leave luxd holding its connection.
 func TestRunnerAbruptDisconnectClosesServerConn(t *testing.T) {
 	s := testServer(t)
 	url, token, tl := runnerWSServer(t, s)
@@ -180,13 +161,13 @@ func TestRunnerAbruptDisconnectClosesServerConn(t *testing.T) {
 	defer cancel()
 	const n = 6
 	for i := range n {
-		_, tcp, hostID := dialRunner(t, ctx, url, token, "h1")
+		ws, tcp, hostID := dialRunner(t, ctx, url, token, "h1")
 		waitConn(t, s, hostID, nil)
-		// No close frame: a reset (the host vanished) or a bare FIN.
 		if i%2 == 0 {
-			_ = tcp.SetLinger(0)
+			_ = tcp.SetLinger(0) // RST, else a bare FIN
 		}
 		_ = tcp.Close()
+		ws.CloseNow() // its TCP is gone: no close frame
 		waitGone(t, s, hostID)
 	}
 	if got := len(tl.accepted()); got != n {
@@ -216,8 +197,7 @@ func TestRunnerCleanDisconnectAndReplaceCloseServerConn(t *testing.T) {
 
 	ws1, _, hostID := dialRunner(t, ctx, url, token, "h1")
 	first := waitConn(t, s, hostID, nil)
-	// The old runner keeps reading, as a live one does, so it answers the
-	// close handshake.
+	// The old runner keeps reading, so it answers the close handshake.
 	replaced := make(chan error, 1)
 	go func() {
 		for {
@@ -227,13 +207,11 @@ func TestRunnerCleanDisconnectAndReplaceCloseServerConn(t *testing.T) {
 			}
 		}
 	}()
-	// The same host again, while the first is still connected.
 	ws2, _, hostID2 := dialRunner(t, ctx, url, token, "h1")
 	if hostID2 != hostID {
 		t.Fatalf("reconnect registered %s, want %s", hostID2, hostID)
 	}
-	waitConn(t, s, hostID, first) // the new connection replaces the old one
-	// The replaced connection got its close frame.
+	waitConn(t, s, hostID, first) // replaces the live first one
 	if err := <-replaced; websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
 		t.Fatalf("replaced connection read %v, want policy violation", err)
 	}
@@ -245,7 +223,6 @@ func TestRunnerCleanDisconnectAndReplaceCloseServerConn(t *testing.T) {
 	if s.hub.conn(hostID) == nil {
 		t.Fatal("ending the replaced connection dropped the new one")
 	}
-	// A clean close of the live one.
 	if err := ws2.Close(websocket.StatusNormalClosure, "bye"); err != nil {
 		t.Fatal(err)
 	}
