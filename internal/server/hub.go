@@ -169,11 +169,25 @@ func (h *Hub) route(id string, f proto.Frame) {
 	}
 }
 
-func (h *Hub) closeAll() {
+// closeAll closes every runner connection, concurrently and outside the
+// hub lock (a dead peer's close handshake waits up to 10 s), until ctx
+// ends: closes still in progress then go on without it.
+func (h *Hub) closeAll(ctx context.Context) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	conns := make([]*runnerConn, 0, len(h.conns))
 	for _, c := range h.conns {
-		c.ws.Close(websocket.StatusGoingAway, "luxd shutting down")
+		conns = append(conns, c)
+	}
+	h.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, c := range conns {
+		wg.Go(func() { c.ws.Close(websocket.StatusGoingAway, "luxd shutting down") })
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 
@@ -264,11 +278,17 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	s.hub.mu.Lock()
-	if old := s.hub.conns[c.hostID]; old != nil {
-		old.ws.Close(websocket.StatusPolicyViolation, "replaced by a new connection")
-	}
+	old := s.hub.conns[c.hostID]
 	s.hub.conns[c.hostID] = c
 	s.hub.mu.Unlock()
+	if old != nil {
+		// Never under the hub lock: the close handshake waits up to 10 s
+		// on a dead peer (the usual reason for a replacement), and every
+		// hub operation would wait with it. Nor on this handler: the new
+		// connection starts at once. The old handler's own removal only
+		// deletes its entry, which is no longer it.
+		go old.ws.Close(websocket.StatusPolicyViolation, "replaced by a new connection")
+	}
 	s.log.Info("runner connected", "host", c.hostID, "name", hello.Labels["name"])
 	defer func() {
 		s.hub.mu.Lock()
