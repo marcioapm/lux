@@ -191,17 +191,30 @@ func (h *Hub) closeAll(ctx context.Context) {
 	}
 }
 
+// heartbeatAckWait is how long a runner waits for luxd's ack of a
+// heartbeat before it starts the next interval: the runner's heartbeat
+// hctx (internal/runner/diskguard.go:610, sendHeartbeat). It must change
+// with it.
+const heartbeatAckWait = 10 * time.Second
+
 // runnerSilence is how long luxd waits for a frame from a runner before
-// taking it for gone: two of its heartbeat intervals, as the runner
-// computes them from the lease luxd's Welcome says (a third of it, at
-// least a second; 30 s when it says none). luxd acks every heartbeat, and
-// the runner gives luxd the same two intervals (runner.conn.readLive).
+// taking it for gone. The runner heartbeats every third of the lease
+// luxd's Welcome says (at least a second; 30 s when it says none), but
+// starts each interval only once the previous heartbeat's ack arrived or
+// heartbeatAckWait passed: luxd's ack queues behind every live frame and
+// durable message ahead of it on the connection, so heartbeats can be
+// interval + heartbeatAckWait apart (plus the time the runner takes to
+// gather one). Two such gaps, and never less than the lease, past which
+// the reaper takes the host for lost anyway. Wider than what the runner
+// gives luxd (runner.conn.readLive): luxd's frames are not paced by the
+// runner's acks.
 func runnerSilence(leaseSeconds float64) time.Duration {
 	lease := time.Duration(leaseSeconds * float64(time.Second))
 	if lease <= 0 {
 		lease = 30 * time.Second
 	}
-	return 2 * max(lease/3, time.Second)
+	every := max(lease/3, time.Second)
+	return max(lease, 2*every+heartbeatAckWait)
 }
 
 // deliveryLoop re-checks pending messages periodically, so messages queued
@@ -329,8 +342,8 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 
 	// A runner gone without a word (no FIN, no RST) is otherwise noticed
 	// only by TCP keepalive, minutes later, holding its hub slot and
-	// socket meanwhile. It heartbeats every third of the lease and luxd
-	// acks each, as the runner expects of luxd (runner.conn.readLive).
+	// socket meanwhile. It heartbeats every third of the lease, each
+	// after luxd acked the last (runnerSilence).
 	silence := runnerSilence(welcome.LeaseSeconds)
 	for {
 		var f proto.Frame
