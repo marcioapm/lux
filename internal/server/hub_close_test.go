@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -128,8 +129,26 @@ func waitGone(t *testing.T, s *Server, hostID string) {
 	}
 }
 
+// waitConn waits until the hub has a connection for hostID other than not,
+// and returns it. luxd writes welcome before it registers the connection,
+// so a runner having its welcome does not mean the hub has it yet.
+func waitConn(t *testing.T, s *Server, hostID string, not *runnerConn) *runnerConn {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if c := s.hub.conn(hostID); c != nil && c != not {
+			return c
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("host %s: no new connection registered", hostID)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // requireAllClosed fails unless luxd closed every connection it accepted.
-func requireAllClosed(t *testing.T, tl *closeTrackingListener) {
+// round names connection i in the failure message.
+func requireAllClosed(t *testing.T, tl *closeTrackingListener, round func(i int) string) {
 	t.Helper()
 	conns := tl.accepted()
 	if len(conns) == 0 {
@@ -137,16 +156,16 @@ func requireAllClosed(t *testing.T, tl *closeTrackingListener) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	open := 0
-	for _, c := range conns {
+	var open []string
+	for i, c := range conns {
 		select {
 		case <-c.closed:
 		case <-ctx.Done():
-			open++
+			open = append(open, round(i))
 		}
 	}
-	if open > 0 {
-		t.Fatalf("luxd left %d of %d runner connections open", open, len(conns))
+	if len(open) > 0 {
+		t.Fatalf("luxd left %d of %d runner connections open: %s", len(open), len(conns), strings.Join(open, ", "))
 	}
 }
 
@@ -162,9 +181,7 @@ func TestRunnerAbruptDisconnectClosesServerConn(t *testing.T) {
 	const n = 6
 	for i := range n {
 		_, tcp, hostID := dialRunner(t, ctx, url, token, "h1")
-		if s.hub.conn(hostID) == nil {
-			t.Fatal("not connected after welcome")
-		}
+		waitConn(t, s, hostID, nil)
 		// No close frame: a reset (the host vanished) or a bare FIN.
 		if i%2 == 0 {
 			_ = tcp.SetLinger(0)
@@ -175,11 +192,22 @@ func TestRunnerAbruptDisconnectClosesServerConn(t *testing.T) {
 	if got := len(tl.accepted()); got != n {
 		t.Fatalf("accepted %d connections, want %d", got, n)
 	}
-	requireAllClosed(t, tl)
+	requireAllClosed(t, tl, func(i int) string {
+		if i%2 == 0 {
+			return fmt.Sprintf("round %d (RST)", i)
+		}
+		return fmt.Sprintf("round %d (FIN)", i)
+	})
 }
 
 // A clean disconnect (a close frame) and a reconnect that replaces a live
 // connection both leave no server-side connection open.
+//
+// This is a regression guard for pre-existing behaviour, not coverage for
+// the deferred CloseNow in serveRunnerWS: the library already closes the
+// connection on both paths, so this passes without that fix. It guards
+// against a future change that ends these paths without going through
+// Close.
 func TestRunnerCleanDisconnectAndReplaceCloseServerConn(t *testing.T) {
 	s := testServer(t)
 	url, token, tl := runnerWSServer(t, s)
@@ -187,7 +215,7 @@ func TestRunnerCleanDisconnectAndReplaceCloseServerConn(t *testing.T) {
 	defer cancel()
 
 	ws1, _, hostID := dialRunner(t, ctx, url, token, "h1")
-	first := s.hub.conn(hostID)
+	first := waitConn(t, s, hostID, nil)
 	// The old runner keeps reading, as a live one does, so it answers the
 	// close handshake.
 	replaced := make(chan error, 1)
@@ -204,9 +232,7 @@ func TestRunnerCleanDisconnectAndReplaceCloseServerConn(t *testing.T) {
 	if hostID2 != hostID {
 		t.Fatalf("reconnect registered %s, want %s", hostID2, hostID)
 	}
-	if c := s.hub.conn(hostID); c == nil || c == first {
-		t.Fatal("the new connection did not replace the old one")
-	}
+	waitConn(t, s, hostID, first) // the new connection replaces the old one
 	// The replaced connection got its close frame.
 	if err := <-replaced; websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
 		t.Fatalf("replaced connection read %v, want policy violation", err)
@@ -224,5 +250,7 @@ func TestRunnerCleanDisconnectAndReplaceCloseServerConn(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitGone(t, s, hostID)
-	requireAllClosed(t, tl)
+	requireAllClosed(t, tl, func(i int) string {
+		return fmt.Sprintf("connection %d (0 replaced, 1 closed cleanly)", i)
+	})
 }
