@@ -5,7 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/marcioapm/lux/internal/proto"
+	"github.com/marcioapm/lux/internal/store"
 )
 
 // restartFixture is a host registered once, then running r1 at epoch 1
@@ -95,7 +98,9 @@ func TestRestartHelloRenewalStillExpires(t *testing.T) {
 }
 
 // A Hello renews only what the host holds at the epoch it reports: not a
-// placement at a newer epoch than the runner has, nor one on another host.
+// placement at a newer epoch than the runner has. (A reported placement on
+// another host is never a candidate: reconciliation renews only the host's
+// own; TestRenewHeldLeasesOnlyOnTheHost checks the UPDATE itself.)
 func TestRestartHelloRenewsOnlyHeldEpoch(t *testing.T) {
 	s := testServer(t)
 	ctx := context.Background()
@@ -106,21 +111,42 @@ func TestRestartHelloRenewsOnlyHeldEpoch(t *testing.T) {
 	execSQL(t, s, ctx, `UPDATE runs SET current_epoch = 2 WHERE id = 'r1'`)
 	execSQL(t, s, ctx, `INSERT INTO placements (id, tenant_id, run_id, host_id, epoch, state, lease_expires_at)
 		VALUES ('p2', 't1', 'r1', $1, 2, 'assigned', now() + interval '8 seconds')`, h1)
-	// r2 runs on another host.
+
+	if _, err := s.registerHost(ctx, tok, proto.Hello{Name: "h1", ProtocolVersion: proto.Version, Arch: "arm64",
+		Live: []proto.LivePlacement{{RunID: "r1", Epoch: 1, State: "running"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if left := leaseLeft(t, s, "p2"); left > 8 {
+		t.Fatalf("p2: lease %.1fs left after the Hello; want it unrenewed (≤ 8s)", left)
+	}
+}
+
+func leaseLeft(t *testing.T, s *Server, id string) float64 {
+	t.Helper()
+	var left float64
+	systemScan(t, s, `SELECT extract(epoch FROM lease_expires_at - now()) FROM placements WHERE id = $1`, []any{id}, &left)
+	return left
+}
+
+// The renewal UPDATE renews only placements on the host it is given: a
+// candidate (run, epoch) held on another host keeps that host's lease.
+func TestRenewHeldLeasesOnlyOnTheHost(t *testing.T) {
+	s := testServer(t)
+	ctx := context.Background()
+	_, h1 := restartFixture(t, s, ctx, 8*time.Second)
 	execSQL(t, s, ctx, `INSERT INTO hosts (id, tenant_id, name, state, last_heartbeat) VALUES ('h2', 't1', 'h2', 'ready', now())`)
 	execSQL(t, s, ctx, `INSERT INTO runs (id, tenant_id, spec, state, current_epoch) VALUES ('r2', 't1', '{}', 'running', 1)`)
 	execSQL(t, s, ctx, `INSERT INTO placements (id, tenant_id, run_id, host_id, epoch, state, lease_expires_at)
 		VALUES ('p3', 't1', 'r2', 'h2', 1, 'running', now() + interval '8 seconds')`)
-
-	if _, err := s.registerHost(ctx, tok, proto.Hello{Name: "h1", ProtocolVersion: proto.Version, Arch: "arm64",
-		Live: []proto.LivePlacement{{RunID: "r1", Epoch: 1, State: "running"}, {RunID: "r2", Epoch: 1, State: "running"}}}); err != nil {
+	if err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error {
+		return s.renewHeldLeases(ctx, tx, h1, []string{"r1", "r2"}, []int{1, 1})
+	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"p2", "p3"} {
-		var left float64
-		systemScan(t, s, `SELECT extract(epoch FROM lease_expires_at - now()) FROM placements WHERE id = $1`, []any{id}, &left)
-		if left > 8 {
-			t.Fatalf("%s: lease %.1fs left after the Hello; want it unrenewed (≤ 8s)", id, left)
-		}
+	if left := leaseLeft(t, s, "p1"); left < 20 {
+		t.Fatalf("p1 (on h1): lease %.1fs left; want renewed", left)
+	}
+	if left := leaseLeft(t, s, "p3"); left > 8 {
+		t.Fatalf("p3 (on h2): lease %.1fs left; want unrenewed (≤ 8s)", left)
 	}
 }

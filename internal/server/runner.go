@@ -333,16 +333,24 @@ func (s *Server) reconcileHostPlacements(ctx context.Context, tx pgx.Tx, hostID 
 	// grace) loses placements whose runner reconnected late in its backoff
 	// and heartbeats only an interval later. Under the Run locks the reaper
 	// takes, so a reap cannot judge the lease from before this renewal.
-	if len(renew) > 0 {
-		if _, err := tx.Exec(ctx, `UPDATE placements p SET lease_expires_at = now() + $2::interval
-			FROM unnest($3::text[], $4::int[]) AS u(run_id, epoch)
-			WHERE p.run_id = u.run_id AND p.epoch = u.epoch AND p.host_id = $1
-			  AND p.state IN `+livePlacementStates,
-			hostID, interval(s.cfg.LeaseDuration), renew, renewEpochs); err != nil {
-			return err
-		}
+	if err := s.renewHeldLeases(ctx, tx, hostID, renew, renewEpochs); err != nil {
+		return err
 	}
 	return later.write()
+}
+
+// renewHeldLeases renews for a lease the placements (runs[i], epochs[i])
+// that hostID holds in a live state; any other candidate is left alone.
+func (s *Server) renewHeldLeases(ctx context.Context, tx pgx.Tx, hostID string, runs []string, epochs []int) error {
+	if len(runs) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `UPDATE placements p SET lease_expires_at = now() + $2::interval
+		FROM unnest($3::text[], $4::int[]) AS u(run_id, epoch)
+		WHERE p.run_id = u.run_id AND p.epoch = u.epoch AND p.host_id = $1
+		  AND p.state IN `+livePlacementStates,
+		hostID, interval(s.cfg.LeaseDuration), runs, epochs)
+	return err
 }
 
 // syncProviderCapacity splits only the open provider period. A price fetched
