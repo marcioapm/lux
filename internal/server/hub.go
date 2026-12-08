@@ -386,18 +386,38 @@ func readFrame(ctx context.Context, ws *websocket.Conn, f *proto.Frame) error {
 }
 
 // readFrameWithin is readFrame, giving up (silent) if no message starts
-// within silence. Only the wait for a message is bounded: one already
+// within silence (runnerSilence: wider than the runner's own readLive
+// window, see there). Only the wait for a message is bounded: one already
 // arriving is read to its end however long it takes (a large diff on a
 // slow link), since a runner sends nothing else, heartbeats included,
 // until it is written. Giving up closes the connection (the library does
 // on a read's context ending).
 func readFrameWithin(ctx context.Context, ws *websocket.Conn, f *proto.Frame, silence time.Duration) (silent bool, err error) {
+	// The library reads a message's body under the context its Reader
+	// was given, so the deadline and the message's start race for one
+	// state: whichever claims it first decides. A message that started
+	// is never cut by the deadline; once the deadline claimed it, a
+	// message starting in the same instant is silence too (its body
+	// cannot be read: the context is cancelled).
+	const (
+		waiting = iota
+		started
+		expired
+	)
+	var state atomic.Int32
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var expired atomic.Bool
-	timer := time.AfterFunc(silence, func() { expired.Store(true); cancel() })
+	timer := time.AfterFunc(silence, func() {
+		if state.CompareAndSwap(waiting, expired) {
+			cancel()
+		}
+	})
+	defer timer.Stop()
 	_, r, err := ws.Reader(rctx)
-	if !timer.Stop() && expired.Load() && ctx.Err() == nil {
+	if !state.CompareAndSwap(waiting, started) {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
 		return true, errors.New("runner silent")
 	}
 	if err != nil {
