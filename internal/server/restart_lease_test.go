@@ -33,12 +33,14 @@ func restartFixture(t *testing.T, s *Server, ctx context.Context, leaseLeft time
 
 // elapse moves the fixture's clock forward by d: the lease and the host's
 // heartbeat age by d, and luxd records itself alive as it does every
-// aliveEvery (d is shorter than aliveGap, so no gap).
+// aliveEvery (d is shorter than aliveGap, so no gap). The last record is
+// put d before the clock, not moved back by d: the wall time the test
+// took since does not count towards a gap.
 func elapse(t *testing.T, s *Server, ctx context.Context, d time.Duration) {
 	t.Helper()
 	execSQL(t, s, ctx, `UPDATE placements SET lease_expires_at = lease_expires_at - $1::interval`, interval(d))
 	execSQL(t, s, ctx, `UPDATE hosts SET last_heartbeat = last_heartbeat - $1::interval`, interval(d))
-	execSQL(t, s, ctx, `UPDATE luxd_alive SET at = at - $1::interval`, interval(d))
+	execSQL(t, s, ctx, `UPDATE luxd_alive SET at = clock_timestamp() - $1::interval`, interval(d))
 	if gap, err := s.recordAlive(ctx); err != nil || gap != nil {
 		t.Fatalf("record after %v: gap %v, err %v; want no gap", d, gap, err)
 	}
@@ -83,14 +85,15 @@ func TestRestartHelloRenewalStillExpires(t *testing.T) {
 		Live: []proto.LivePlacement{{RunID: "r1", Epoch: 1, State: "running"}}}); err != nil {
 		t.Fatal(err)
 	}
+	// 24 s of the 30 s lease, leaving the wall time the test takes 6 s.
 	for range 3 {
-		elapse(t, s, ctx, 9*time.Second)
+		elapse(t, s, ctx, 8*time.Second)
 		reapHeartbeats(ctx, t, s)
 		if st, reason := p1State(t, s); st != "running" {
 			t.Fatalf("within the lease the Hello renewed: placement %q (%s)", st, reason)
 		}
 	}
-	elapse(t, s, ctx, 4*time.Second)
+	elapse(t, s, ctx, 8*time.Second)
 	reapHeartbeats(ctx, t, s)
 	if st, reason := p1State(t, s); st != "lost" || reason != "lease expired: host stopped heartbeating" {
 		t.Fatalf("no heartbeat for a lease after the Hello: placement %q (%s); want lost by lease expiry", st, reason)
