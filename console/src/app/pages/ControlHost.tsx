@@ -1,10 +1,13 @@
 import { Card, formatBytes, formatCores, SectionHeader, TimeSeriesChart, type Series } from "@lux/design-system";
 import { useMemo } from "react";
-import type { Control, MachinePoint } from "../../api/index.ts";
+import type { Control, LuxdSample, MachinePoint } from "../../api/index.ts";
 import { lineSeries } from "./common.tsx";
 import { ProcessCards, type ProcessSeries } from "./ProcessCards.tsx";
 
 const CAPACITY = { color: "var(--fg-faint)", dashed: true };
+
+/** Each luxd process's samples, as the luxd ProcessCards lines are. */
+const luxdGroups = (control: Control | undefined): LuxdSample[][] => (control?.luxd ?? []).map((l) => l.samples);
 
 /**
  * The control host: the machines luxd runs on, its Postgres, and each luxd
@@ -29,6 +32,8 @@ export function ControlHost({ control }: { control: Control | undefined }) {
       disks,
       dbSize: lineSeries(pg, [(p) => p.bytes]),
       dbConns: lineSeries(pg, [(p) => p.connections]),
+      // Per luxd process: its open fds, then its runner WebSockets.
+      sockets: lineSeries(luxdGroups(control), [(s: LuxdSample) => s.openFds, (s: LuxdSample) => s.runnerSockets]),
     };
   }, [control]);
   // A luxd process in a legend: its machine, and the tail of its id to tell a restart apart.
@@ -39,6 +44,12 @@ export function ControlHost({ control }: { control: Control | undefined }) {
       const name = one ? "" : ` · ${m.hostname}`;
       return [{ label: used + name, color: i + 1, area: one }, { label: cap + name, ...CAPACITY, color: one ? CAPACITY.color : i + 1 }];
     });
+  const luxdLines: Series[] = luxd.flatMap((l, i) => {
+    const name = luxd.length === 1 ? "" : ` · ${l.name}`;
+    return [{ label: `Open fds${name}`, color: i + 1, step: true }, { label: `Runner WebSockets${name}`, color: i + 1, dashed: true, step: true }];
+  });
+  // Nothing to show from a luxd that predates these figures.
+  const showSockets = luxdGroups(control).some((g) => g.some((s) => s.openFds != null || s.runnerSockets != null));
   const last = machines.at(-1)?.samples.at(-1);
   const pgLast = control?.postgres.at(-1);
   const hosts = machines.map((m) => m.hostname).join(", ");
@@ -64,6 +75,11 @@ export function ControlHost({ control }: { control: Control | undefined }) {
           <TimeSeriesChart x={data.dbConns.x} ys={data.dbConns.ys} series={[{ label: "Connections", color: 6, step: true }]} unit="count" />
         </Card>
         <ProcessCards title="luxd" what="the luxd process" processes={luxd} />
+        {showSockets && (
+          <Card title="luxd sockets" subtitle="open file descriptors vs runner WebSockets (dashed): fds growing away from runners is a leak">
+            <TimeSeriesChart x={data.sockets.x} ys={data.sockets.ys} series={luxdLines} unit="count" />
+          </Card>
+        )}
       </div>
     </>
   );

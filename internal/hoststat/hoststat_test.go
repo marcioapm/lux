@@ -107,3 +107,23 @@ func TestProcessSampler(t *testing.T) {
 		t.Fatalf("stored, yet the peak is still %d", *c.PeakRSSBytes)
 	}
 }
+
+// OpenFDs counts what the process holds open, not the read's own fd.
+func TestOpenFDs(t *testing.T) {
+	before, err := OpenFDs()
+	if err != nil {
+		t.Skipf("no /proc/self/fd: %v", err)
+	}
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	after, err := OpenFDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before+1 {
+		t.Fatalf("one file opened: %d fds, then %d", before, after)
+	}
+}

@@ -174,3 +174,14 @@ func (s *ProcessSampler) Stored() {
 }
 
 func seconds(t syscall.Timeval) float64 { return float64(t.Sec) + float64(t.Usec)/1e6 }
+
+// OpenFDs counts the calling process's open file descriptors, from
+// /proc/self/fd (Linux only: an error elsewhere). The descriptor the count
+// reads the directory through is not counted.
+func OpenFDs() (int64, error) {
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return 0, err
+	}
+	return int64(max(len(fds)-1, 0)), nil
+}

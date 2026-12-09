@@ -444,11 +444,13 @@ var (
 	// The control host, per luxd process (on its machine): CPU a counter,
 	// memory and connections levels, totals (cores, memory, disk) their
 	// maximum; the database size and disk use the bucket's mean; luxd's
-	// process as the hosts' runner.
+	// process as the hosts' runner; its open fds and runner sockets levels.
 	controlRollup = rollup{table: "control_samples", keys: []string{"instance", "hostname"},
-		cols: append([]string{"cpu_seconds", "cpus", "mem_bytes", "mem_total", "db_bytes", "db_connections"}, procNames...),
+		cols: append([]string{"cpu_seconds", "cpus", "mem_bytes", "mem_total", "db_bytes", "db_connections",
+			"luxd_fds", "runner_sockets"}, procNames...),
 		aggs: append([]string{"max(cpu_seconds)", "max(cpus)", "avg(mem_bytes)::bigint", "max(mem_total)",
-			"avg(db_bytes)::bigint", "round(avg(db_connections))::int"}, procAggs...),
+			"avg(db_bytes)::bigint", "round(avg(db_connections))::int",
+			"avg(luxd_fds)::bigint", "round(avg(runner_sockets))::int"}, procAggs...),
 		match: "d.instance = s.instance"}
 	controlDiskRollup = rollup{table: "control_disk_samples", keys: []string{"instance", "path"},
 		cols:  []string{"used_bytes", "free_bytes", "total_bytes"},
@@ -583,8 +585,9 @@ var (
 			` + procParams(8) + `
 		FROM placements pl WHERE pl.host_id = $1 AND pl.state IN ` + livePlacementStates + `
 		ON CONFLICT DO NOTHING`
-	insertControlSample = `INSERT INTO control_samples (instance, hostname, res, at, cpu_seconds, cpus, mem_bytes, mem_total, db_bytes, db_connections, ` + procCols + `)
-		VALUES ($1, $2, 0, now(), $3, $4, $5, $6, $7, $8, ` + procParams(9) + `)
+	insertControlSample = `INSERT INTO control_samples (instance, hostname, res, at, cpu_seconds, cpus, mem_bytes, mem_total, db_bytes, db_connections,
+			luxd_fds, runner_sockets, ` + procCols + `)
+		VALUES ($1, $2, 0, now(), $3, $4, $5, $6, $7, $8, $9, $10, ` + procParams(11) + `)
 		ON CONFLICT DO NOTHING`
 )
 
