@@ -149,9 +149,10 @@ func leaseLeft(t *testing.T, s *Server, id string) float64 {
 	return left
 }
 
-// The renewal UPDATE renews only live placements on the host it is given:
-// a candidate (run, epoch) held on another host keeps that host's lease,
-// and one the host holds no longer live keeps its own.
+// The renewal UPDATE renews only live placements on the host it is given
+// at the candidate's epoch: a candidate (run, epoch) held on another host
+// keeps that host's lease, one the host holds no longer live keeps its
+// own, and so does the host's placement of a Run at another epoch.
 func TestRenewHeldLeasesOnlyOnTheHost(t *testing.T) {
 	s := testServer(t)
 	ctx := context.Background()
@@ -164,8 +165,12 @@ func TestRenewHeldLeasesOnlyOnTheHost(t *testing.T) {
 	execSQL(t, s, ctx, `INSERT INTO runs (id, tenant_id, spec, state, current_epoch) VALUES ('r3', 't1', '{}', 'running', 1)`)
 	execSQL(t, s, ctx, `INSERT INTO placements (id, tenant_id, run_id, host_id, epoch, state, ended_at, lease_expires_at)
 		VALUES ('p4', 't1', 'r3', $1, 1, 'lost', now(), now() + interval '8 seconds')`, h1)
+	// r4 runs on h1 at epoch 2: a candidate at epoch 1 is not it.
+	execSQL(t, s, ctx, `INSERT INTO runs (id, tenant_id, spec, state, current_epoch) VALUES ('r4', 't1', '{}', 'running', 2)`)
+	execSQL(t, s, ctx, `INSERT INTO placements (id, tenant_id, run_id, host_id, epoch, state, lease_expires_at)
+		VALUES ('p5', 't1', 'r4', $1, 2, 'running', now() + interval '8 seconds')`, h1)
 	if err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error {
-		return s.renewHeldLeases(ctx, tx, h1, []string{"r1", "r2", "r3"}, []int{1, 1, 1})
+		return s.renewHeldLeases(ctx, tx, h1, []string{"r1", "r2", "r3", "r4"}, []int{1, 1, 1, 1})
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -177,6 +182,9 @@ func TestRenewHeldLeasesOnlyOnTheHost(t *testing.T) {
 	}
 	if left := leaseLeft(t, s, "p4"); left > 8 {
 		t.Fatalf("p4 (lost, on h1): lease %.1fs left; want unrenewed (≤ 8s)", left)
+	}
+	if left := leaseLeft(t, s, "p5"); left > 8 {
+		t.Fatalf("p5 (on h1 at epoch 2, candidate at 1): lease %.1fs left; want unrenewed (≤ 8s)", left)
 	}
 }
 
