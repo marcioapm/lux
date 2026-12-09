@@ -52,6 +52,27 @@ func p1State(t *testing.T, s *Server) (state, reason string) {
 	return state, reason
 }
 
+// helloLive is h1's runner reconnecting with each of runs live, running,
+// at epoch 1.
+func helloLive(ctx context.Context, s *Server, tok *hostToken, runs ...string) error {
+	var live []proto.LivePlacement
+	for _, id := range runs {
+		live = append(live, proto.LivePlacement{RunID: id, Epoch: 1, State: "running"})
+	}
+	_, err := s.registerHost(ctx, tok, proto.Hello{Name: "h1", ProtocolVersion: proto.Version, Arch: "arm64", Live: live})
+	return err
+}
+
+// runOnH2 adds host h2 running r2 at epoch 1 (placement p3) with 8 s left
+// on its lease.
+func runOnH2(t *testing.T, s *Server, ctx context.Context) {
+	t.Helper()
+	execSQL(t, s, ctx, `INSERT INTO hosts (id, tenant_id, name, state, last_heartbeat) VALUES ('h2', 't1', 'h2', 'ready', now())`)
+	execSQL(t, s, ctx, `INSERT INTO runs (id, tenant_id, spec, state, current_epoch) VALUES ('r2', 't1', '{}', 'running', 1)`)
+	execSQL(t, s, ctx, `INSERT INTO placements (id, tenant_id, run_id, host_id, epoch, state, lease_expires_at)
+		VALUES ('p3', 't1', 'r2', 'h2', 1, 'running', now() + interval '8 seconds')`)
+}
+
 // The 2026-12-08 17:13 restart: luxd was down ~6 s (no gap), the runner's
 // dial backoff brought it back 8.5 s after luxd started, with its live
 // placement in the Hello and 8 s left on the lease its last heartbeat
@@ -63,8 +84,7 @@ func TestRestartLateReconnectKeepsLease(t *testing.T) {
 	ctx := context.Background()
 	tok, _ := restartFixture(t, s, ctx, 8*time.Second)
 
-	if _, err := s.registerHost(ctx, tok, proto.Hello{Name: "h1", ProtocolVersion: proto.Version, Arch: "arm64",
-		Live: []proto.LivePlacement{{RunID: "r1", Epoch: 1, State: "running"}}}); err != nil {
+	if err := helloLive(ctx, s, tok, "r1"); err != nil {
 		t.Fatal(err)
 	}
 	// 8.5 s later the reaper runs, before the runner's next heartbeat.
@@ -81,8 +101,7 @@ func TestRestartHelloRenewalStillExpires(t *testing.T) {
 	s := testServer(t)
 	ctx := context.Background()
 	tok, _ := restartFixture(t, s, ctx, 8*time.Second)
-	if _, err := s.registerHost(ctx, tok, proto.Hello{Name: "h1", ProtocolVersion: proto.Version, Arch: "arm64",
-		Live: []proto.LivePlacement{{RunID: "r1", Epoch: 1, State: "running"}}}); err != nil {
+	if err := helloLive(ctx, s, tok, "r1"); err != nil {
 		t.Fatal(err)
 	}
 	// 24 s of the 30 s lease, leaving the wall time the test takes 6 s.
@@ -119,27 +138,19 @@ func TestRestartHelloRenewsOnlyHeldEpoch(t *testing.T) {
 	execSQL(t, s, ctx, `INSERT INTO placements (id, tenant_id, run_id, host_id, epoch, state, lease_expires_at)
 		VALUES ('p2', 't1', 'r1', $1, 2, 'assigned', now() + interval '8 seconds')`, h1)
 	// r2 runs on another host.
-	execSQL(t, s, ctx, `INSERT INTO hosts (id, tenant_id, name, state, last_heartbeat) VALUES ('h2', 't1', 'h2', 'ready', now())`)
-	execSQL(t, s, ctx, `INSERT INTO runs (id, tenant_id, spec, state, current_epoch) VALUES ('r2', 't1', '{}', 'running', 1)`)
-	execSQL(t, s, ctx, `INSERT INTO placements (id, tenant_id, run_id, host_id, epoch, state, lease_expires_at)
-		VALUES ('p3', 't1', 'r2', 'h2', 1, 'running', now() + interval '8 seconds')`)
+	runOnH2(t, s, ctx)
 
-	if _, err := s.registerHost(ctx, tok, proto.Hello{Name: "h1", ProtocolVersion: proto.Version, Arch: "arm64",
-		Live: []proto.LivePlacement{{RunID: "r1", Epoch: 1, State: "running"}, {RunID: "r2", Epoch: 1, State: "running"}}}); err != nil {
+	if err := helloLive(ctx, s, tok, "r1", "r2"); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"p2", "p3"} {
-		if left := leaseLeft(t, s, id); left > 8 {
-			t.Fatalf("%s: lease %.1fs left after the Hello; want it unrenewed (≤ 8s)", id, left)
-		}
+		wantUnrenewed(t, s, id, id)
 	}
 	// p1 is at the epoch reported, but no longer live: left alone.
 	if st, reason := p1State(t, s); st != "lost" {
 		t.Fatalf("p1: %q (%s) after the Hello; want still lost", st, reason)
 	}
-	if left := leaseLeft(t, s, "p1"); left > 8 {
-		t.Fatalf("p1 (lost): lease %.1fs left after the Hello; want it unrenewed (≤ 8s)", left)
-	}
+	wantUnrenewed(t, s, "p1", "p1 (lost)")
 }
 
 func leaseLeft(t *testing.T, s *Server, id string) float64 {
@@ -147,6 +158,15 @@ func leaseLeft(t *testing.T, s *Server, id string) float64 {
 	var left float64
 	systemScan(t, s, `SELECT extract(epoch FROM lease_expires_at - now()) FROM placements WHERE id = $1`, []any{id}, &left)
 	return left
+}
+
+// wantUnrenewed fails unless placement id keeps the 8 s left the test gave
+// it (or less): it was not renewed. what names it in the failure.
+func wantUnrenewed(t *testing.T, s *Server, id, what string) {
+	t.Helper()
+	if left := leaseLeft(t, s, id); left > 8 {
+		t.Fatalf("%s: lease %.1fs left; want unrenewed (≤ 8s)", what, left)
+	}
 }
 
 // The renewal UPDATE renews only live placements on the host it is given
@@ -157,10 +177,7 @@ func TestRenewHeldLeasesOnlyOnTheHost(t *testing.T) {
 	s := testServer(t)
 	ctx := context.Background()
 	_, h1 := restartFixture(t, s, ctx, 8*time.Second)
-	execSQL(t, s, ctx, `INSERT INTO hosts (id, tenant_id, name, state, last_heartbeat) VALUES ('h2', 't1', 'h2', 'ready', now())`)
-	execSQL(t, s, ctx, `INSERT INTO runs (id, tenant_id, spec, state, current_epoch) VALUES ('r2', 't1', '{}', 'running', 1)`)
-	execSQL(t, s, ctx, `INSERT INTO placements (id, tenant_id, run_id, host_id, epoch, state, lease_expires_at)
-		VALUES ('p3', 't1', 'r2', 'h2', 1, 'running', now() + interval '8 seconds')`)
+	runOnH2(t, s, ctx)
 	// r3 ended on h1: a candidate no longer live is not renewed either.
 	execSQL(t, s, ctx, `INSERT INTO runs (id, tenant_id, spec, state, current_epoch) VALUES ('r3', 't1', '{}', 'running', 1)`)
 	execSQL(t, s, ctx, `INSERT INTO placements (id, tenant_id, run_id, host_id, epoch, state, ended_at, lease_expires_at)
@@ -177,15 +194,9 @@ func TestRenewHeldLeasesOnlyOnTheHost(t *testing.T) {
 	if left := leaseLeft(t, s, "p1"); left < 20 {
 		t.Fatalf("p1 (on h1): lease %.1fs left; want renewed", left)
 	}
-	if left := leaseLeft(t, s, "p3"); left > 8 {
-		t.Fatalf("p3 (on h2): lease %.1fs left; want unrenewed (≤ 8s)", left)
-	}
-	if left := leaseLeft(t, s, "p4"); left > 8 {
-		t.Fatalf("p4 (lost, on h1): lease %.1fs left; want unrenewed (≤ 8s)", left)
-	}
-	if left := leaseLeft(t, s, "p5"); left > 8 {
-		t.Fatalf("p5 (on h1 at epoch 2, candidate at 1): lease %.1fs left; want unrenewed (≤ 8s)", left)
-	}
+	wantUnrenewed(t, s, "p3", "p3 (on h2)")
+	wantUnrenewed(t, s, "p4", "p4 (lost, on h1)")
+	wantUnrenewed(t, s, "p5", "p5 (on h1 at epoch 2, candidate at 1)")
 }
 
 // The Hello renews in the reconciliation transaction, under the Run locks
@@ -214,11 +225,7 @@ func TestRestartHelloRenewsUnderTheRunLock(t *testing.T) {
 	}()
 	<-locked
 	helloed := make(chan error, 1)
-	go func() {
-		_, err := s.registerHost(ctx, tok, proto.Hello{Name: "h1", ProtocolVersion: proto.Version, Arch: "arm64",
-			Live: []proto.LivePlacement{{RunID: "r1", Epoch: 1, State: "running"}}})
-		helloed <- err
-	}()
+	go func() { helloed <- helloLive(ctx, s, tok, "r1") }()
 	waitLockWaiters(t, ctx, s, 1)
 	reaped := make(chan error, 1)
 	go func() { reaped <- s.reapLeases(ctx) }()

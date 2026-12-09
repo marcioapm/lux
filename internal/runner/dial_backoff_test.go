@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -32,24 +33,12 @@ func sec(ds ...float64) []time.Duration {
 	return out
 }
 
-func equalDurations(a, b []time.Duration) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // Failed dials without a Welcome double up to MaxReconnectWait: a luxd
 // that refuses is not dialed in a hot loop.
 func TestDialBackoffGrowsWithoutWelcome(t *testing.T) {
 	b := &dialBackoff{rand: fixedRand(0.5)}
 	got := schedule(b, time.Unix(1000, 0), 7, never)
-	if want := sec(0.5, 1, 2, 4, 8, 10, 10); !equalDurations(got, want) {
+	if want := sec(0.5, 1, 2, 4, 8, 10, 10); !slices.Equal(got, want) {
 		t.Fatalf("waits %v, want %v", got, want)
 	}
 }
@@ -79,7 +68,7 @@ func TestDialBackoffResetsAfterWelcomedDisconnect(t *testing.T) {
 		}
 		return time.Time{}
 	})
-	if want := sec(0.5, 1, 2, 4, 8); !equalDurations(got, want) {
+	if want := sec(0.5, 1, 2, 4, 8); !slices.Equal(got, want) {
 		t.Fatalf("waits after a welcomed disconnect %v, want %v", got, want)
 	}
 }
@@ -91,7 +80,7 @@ func TestDialBackoffRepeatedWelcomeDropGrows(t *testing.T) {
 	b := &dialBackoff{rand: fixedRand(0.5)}
 	got := schedule(b, time.Unix(1000, 0), 7, func(_ int, now time.Time) time.Time { return now })
 	// Reset at 0 s; then 1, 2, 4, 8 (15.5 s since the reset): reset again.
-	if want := sec(0.5, 1, 2, 4, 8, 0.5, 1); !equalDurations(got, want) {
+	if want := sec(0.5, 1, 2, 4, 8, 0.5, 1); !slices.Equal(got, want) {
 		t.Fatalf("waits %v, want %v", got, want)
 	}
 }
