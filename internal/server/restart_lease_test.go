@@ -176,3 +176,49 @@ func TestRenewHeldLeasesOnlyOnTheHost(t *testing.T) {
 		t.Fatalf("p4 (lost, on h1): lease %.1fs left; want unrenewed (≤ 8s)", left)
 	}
 }
+
+// The Hello renews in the reconciliation transaction, under the Run locks
+// the reaper takes: a reap that found r1's lease expired, and waits for
+// r1's lock behind the Hello, rechecks the lease the Hello renewed and
+// leaves r1 running. A renewal after the Hello's locks are let go would
+// let the reap judge the old lease.
+func TestRestartHelloRenewsUnderTheRunLock(t *testing.T) {
+	s := testServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tok, _ := restartFixture(t, s, ctx, 8*time.Second)
+	execSQL(t, s, ctx, `UPDATE placements SET lease_expires_at = now() - interval '1 second' WHERE id = 'p1'`)
+
+	locked, release := make(chan struct{}), make(chan struct{})
+	held := make(chan error, 1)
+	go func() {
+		held <- s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM runs WHERE id = 'r1' FOR UPDATE`); err != nil {
+				return err
+			}
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	<-locked
+	helloed := make(chan error, 1)
+	go func() {
+		_, err := s.registerHost(ctx, tok, proto.Hello{Name: "h1", ProtocolVersion: proto.Version, Arch: "arm64",
+			Live: []proto.LivePlacement{{RunID: "r1", Epoch: 1, State: "running"}}})
+		helloed <- err
+	}()
+	waitLockWaiters(t, ctx, s, 1)
+	reaped := make(chan error, 1)
+	go func() { reaped <- s.reapLeases(ctx) }()
+	waitLockWaiters(t, ctx, s, 2)
+	close(release)
+	for _, c := range []chan error{held, helloed, reaped} {
+		if err := <-c; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st, reason := p1State(t, s); st != "running" {
+		t.Fatalf("the Hello renewed r1's lease before the reap had r1, yet placement %q (%s); want running", st, reason)
+	}
+}
