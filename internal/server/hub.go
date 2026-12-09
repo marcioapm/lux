@@ -170,8 +170,8 @@ func (h *Hub) route(id string, f proto.Frame) {
 }
 
 // closeAll closes every runner connection, concurrently and outside the
-// hub lock (a dead peer's close handshake waits up to 10 s), until ctx
-// ends: closes still in progress then go on without it.
+// hub lock (a dead peer's close handshake waits up to 10 s). It returns
+// when ctx ends; closes still in progress go on without it.
 func (h *Hub) closeAll(ctx context.Context) {
 	h.mu.Lock()
 	conns := make([]*runnerConn, 0, len(h.conns))
@@ -192,22 +192,23 @@ func (h *Hub) closeAll(ctx context.Context) {
 }
 
 // heartbeatAckWait is how long a runner waits for luxd's ack of a
-// heartbeat before it starts the next interval: the runner's heartbeat
-// hctx (internal/runner/diskguard.go:610, sendHeartbeat). It must change
-// with it.
+// heartbeat before it starts the next interval: sendHeartbeat's 10 s hctx
+// in internal/runner/diskguard.go. It must change with it.
 const heartbeatAckWait = 10 * time.Second
 
 // runnerSilence is how long luxd waits for a frame from a runner before
-// taking it for gone. The runner heartbeats every third of the lease
-// luxd's Welcome says (at least a second; 30 s when it says none), but
-// starts each interval only once the previous heartbeat's ack arrived or
-// heartbeatAckWait passed: luxd's ack queues behind every live frame and
-// durable message ahead of it on the connection, so heartbeats can be
-// interval + heartbeatAckWait apart (plus the time the runner takes to
-// gather one). Two such gaps, and never less than the lease, past which
-// the reaper takes the host for lost anyway. Wider than what the runner
-// gives luxd (runner.conn.readLive): luxd's frames are not paced by the
-// runner's acks.
+// taking it for gone. The runner heartbeats every third of the lease its
+// Welcome says (at least 1 s; 30 s when it says none), each interval
+// starting once the last heartbeat's ack arrived or heartbeatAckWait
+// passed. luxd's ack queues behind everything ahead of it on the
+// connection, so heartbeats can be every + heartbeatAckWait + gather apart
+// (gather: the runner reading its usage); 2·every + heartbeatAckWait leaves
+// every − gather to spare (1 s at the 3 s minimum lease, 10 s at the
+// default). refreshNetwork, after the ack, can stretch a gap too; and as
+// the window is never less than the lease, any drop it causes coincides
+// with the reaper losing the host anyway. Wider than the runner's own
+// window on luxd (runner.conn.readLive): luxd's frames are not paced by
+// acks.
 func runnerSilence(leaseSeconds float64) time.Duration {
 	lease := time.Duration(leaseSeconds * float64(time.Second))
 	if lease <= 0 {
@@ -295,11 +296,10 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 	s.hub.conns[c.hostID] = c
 	s.hub.mu.Unlock()
 	if old != nil {
-		// Never under the hub lock: the close handshake waits up to 10 s
-		// on a dead peer (the usual reason for a replacement), and every
-		// hub operation would wait with it. Nor on this handler: the new
-		// connection starts at once. The old handler's own removal only
-		// deletes its entry, which is no longer it.
+		// Async: the close handshake waits up to 10 s on a dead peer (the
+		// usual reason for a replacement), and neither the hub lock nor
+		// the new connection should wait with it. The old handler's
+		// removal deletes only its own entry, no longer this one.
 		go old.ws.Close(websocket.StatusPolicyViolation, "replaced by a new connection")
 	}
 	s.log.Info("runner connected", "host", c.hostID, "name", hello.Labels["name"])
@@ -340,10 +340,8 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 		}
 	}()
 
-	// A runner gone without a word (no FIN, no RST) is otherwise noticed
-	// only by TCP keepalive, minutes later, holding its hub slot and
-	// socket meanwhile. It heartbeats every third of the lease, each
-	// after luxd acked the last (runnerSilence).
+	// A runner gone without a FIN or RST is otherwise noticed only by TCP
+	// keepalive, minutes later, holding its hub slot and socket meanwhile.
 	silence := runnerSilence(welcome.LeaseSeconds)
 	for {
 		var f proto.Frame
@@ -386,19 +384,15 @@ func readFrame(ctx context.Context, ws *websocket.Conn, f *proto.Frame) error {
 }
 
 // readFrameWithin is readFrame, giving up (silent) if no message starts
-// within silence (runnerSilence: wider than the runner's own readLive
-// window, see there). Only the wait for a message is bounded: one already
-// arriving is read to its end however long it takes (a large diff on a
-// slow link), since a runner sends nothing else, heartbeats included,
-// until it is written. Giving up closes the connection (the library does
-// on a read's context ending).
+// within silence. Only the wait is bounded: a message that started is read
+// to its end however long it takes (a large diff on a slow link), as the
+// runner sends nothing else, heartbeats included, until it is written.
+// Expiry cancels the read's context: the library closes the connection on
+// that, or else (a message started in the same instant) the caller's
+// deferred CloseNow does.
 func readFrameWithin(ctx context.Context, ws *websocket.Conn, f *proto.Frame, silence time.Duration) (silent bool, err error) {
-	// The library reads a message's body under the context its Reader
-	// was given, so the deadline and the message's start race for one
-	// state: whichever claims it first decides. A message that started
-	// is never cut by the deadline; once the deadline claimed it, a
-	// message starting in the same instant is silence too (its body
-	// cannot be read: the context is cancelled).
+	// The message's body is read under the Reader's context, so expiry and
+	// the message's start claim one state: the first to claim it decides.
 	const (
 		waiting = iota
 		started
@@ -414,10 +408,7 @@ func readFrameWithin(ctx context.Context, ws *websocket.Conn, f *proto.Frame, si
 	})
 	defer timer.Stop()
 	_, r, err := ws.Reader(rctx)
-	if !state.CompareAndSwap(waiting, started) {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
+	if !state.CompareAndSwap(waiting, started) { // expired
 		return true, errors.New("runner silent")
 	}
 	if err != nil {

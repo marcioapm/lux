@@ -19,6 +19,19 @@ func promptly(t *testing.T, what string, fn func()) {
 	}
 }
 
+// dialDeafRunners connects runners that then read nothing: luxd's close
+// frames go unanswered, as a dead peer's do. It returns their host ids.
+func dialDeafRunners(t *testing.T, ctx context.Context, s *Server, url, token string, names ...string) (hosts []string) {
+	t.Helper()
+	for _, name := range names {
+		ws, _, id := dialRunner(t, ctx, url, token, name)
+		t.Cleanup(func() { ws.CloseNow() })
+		waitConn(t, s, id, nil)
+		hosts = append(hosts, id)
+	}
+	return hosts
+}
+
 // Replacing a runner whose old connection no longer reads (its close
 // handshake waits out its timeouts, as a dead peer's does) blocks no hub
 // operation: the new connection registers, and other hosts' are served,
@@ -80,13 +93,7 @@ func TestHubCloseAllDoesNotHoldHub(t *testing.T) {
 	url, token, tl := runnerWSServer(t, s)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second) // a watchdog
 	defer cancel()
-	var hosts []string
-	for _, name := range []string{"h1", "h2", "h3"} {
-		ws, _, id := dialRunner(t, ctx, url, token, name)
-		defer ws.CloseNow() // reads nothing: luxd's close frames go unanswered
-		waitConn(t, s, id, nil)
-		hosts = append(hosts, id)
-	}
+	hosts := dialDeafRunners(t, ctx, s, url, token, "h1", "h2", "h3")
 	var wg sync.WaitGroup
 	start := time.Now()
 	wg.Go(func() { s.hub.closeAll(ctx) })
@@ -110,13 +117,7 @@ func TestHubCloseAllBoundedByContext(t *testing.T) {
 	url, token, tl := runnerWSServer(t, s)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second) // a watchdog
 	defer cancel()
-	var hosts []string
-	for _, name := range []string{"h1", "h2"} {
-		ws, _, id := dialRunner(t, ctx, url, token, name)
-		defer ws.CloseNow() // reads nothing: luxd's close frames go unanswered
-		waitConn(t, s, id, nil)
-		hosts = append(hosts, id)
-	}
+	hosts := dialDeafRunners(t, ctx, s, url, token, "h1", "h2")
 	sctx, scancel := context.WithTimeout(ctx, time.Second)
 	defer scancel()
 	start := time.Now()

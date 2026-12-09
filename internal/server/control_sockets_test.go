@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/marcioapm/lux/internal/hoststat"
-	"github.com/marcioapm/lux/internal/ids"
 )
 
 // The system tick records luxd's open file descriptors and the runner
@@ -21,8 +20,7 @@ func TestControlSamplesRunnerSockets(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second) // a watchdog
 	defer cancel()
 	s.cfg.DiskPaths = []string{}
-	opKey := ids.Secret("luxk")
-	execSQL(t, s, ctx, `INSERT INTO api_keys (id, tenant_id, name, key_hash, scopes) VALUES ('ko', NULL, 'o', $1, ARRAY['operator'])`, ids.Hash(opKey))
+	opKey := operatorKey(t, s, ctx)
 	wsURL, token, _ := runnerWSServer(t, s)
 
 	const n = 3
@@ -84,8 +82,7 @@ func TestControlRunnerSocketsRollup(t *testing.T) {
 	t.Parallel()
 	s := testServer(t)
 	ctx := context.Background()
-	opKey := ids.Secret("luxk")
-	execSQL(t, s, ctx, `INSERT INTO api_keys (id, tenant_id, name, key_hash, scopes) VALUES ('ko', NULL, 'o', $1, ARRAY['operator'])`, ids.Hash(opKey))
+	opKey := operatorKey(t, s, ctx)
 	hour := time.Now().UTC().Truncate(time.Hour).Add(-3 * time.Hour)
 	started := hour.Add(-time.Hour)
 	for i, p := range []struct {

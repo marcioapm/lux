@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +33,11 @@ func testServerWith(t *testing.T, opts string) *Server {
 	return testServerFrom(t, opts, "", nil)
 }
 
+// migrateMu serialises this package's migrations: each ends in
+// store.ensureAppRole, and parallel tests' ALTER ROLE lux_app collide
+// ("tuple concurrently updated").
+var migrateMu sync.Mutex
+
 // testServerFrom is testServerWith on a database migrated up to upTo ("":
 // every migration), then seeded by seed as the database owner, then
 // migrated the rest of the way: what an upgrade finds.
@@ -52,6 +58,8 @@ func testServerFrom(t *testing.T, opts, upTo string, seed func(*pgx.Conn)) *Serv
 	}
 	cfg := conn.Config()
 	owner := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable", cfg.User, cfg.Password, cfg.Host, cfg.Port, name)
+	migrateMu.Lock()
+	defer migrateMu.Unlock()
 	if upTo != "" {
 		if _, err := store.MigrateUpTo(ctx, owner, "lux_app", upTo); err != nil {
 			t.Fatal(err)

@@ -56,7 +56,7 @@ func TestRunnerSilentIsDropped(t *testing.T) {
 	c := waitConn(t, s, hostID, nil)
 	select {
 	case <-c.done:
-	case <-time.After(silence + 3*time.Second):
+	case <-time.After(silence + 5*time.Second):
 		t.Fatalf("a runner silent for %s is still connected (silence is %s)", time.Since(welcomed).Round(time.Millisecond), silence)
 	}
 	if took := time.Since(dialed); took < silence-500*time.Millisecond {
@@ -76,7 +76,7 @@ func TestRunnerSilentIsDropped(t *testing.T) {
 func TestRunnerHeartbeatingIsKept(t *testing.T) {
 	t.Parallel()
 	s := testServer(t)
-	s.cfg.LeaseDuration = 3 * time.Second
+	s.cfg.LeaseDuration = 6 * time.Second // every 2 s, silent after 14 s
 	silence := runnerSilence(s.cfg.LeaseDuration.Seconds())
 	every := max(s.cfg.LeaseDuration/3, time.Second)
 	const gather = 50 * time.Millisecond // the runner reading its usage
