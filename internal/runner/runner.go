@@ -438,6 +438,11 @@ func (r *Runner) onWelcome(ctx context.Context, w proto.Welcome) {
 	if w.LeaseSeconds > 0 {
 		r.lease.Store(int64(w.LeaseSeconds * float64(time.Second)))
 	}
+	// A heartbeat at once renews every lease: the one due may have timed
+	// out while luxd was away, and the next would wait a full interval,
+	// past the lease of a placement last renewed before the outage. A
+	// heartbeat still in flight keeps the kick, and the next follows it.
+	r.kickHeartbeat()
 	want := map[string]int{}
 	for _, l := range w.Live {
 		want[l.RunID] = l.Epoch

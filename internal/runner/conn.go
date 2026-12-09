@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"strings"
 	"sync"
@@ -49,8 +50,7 @@ func (c *conn) wsURL() string {
 
 // loop keeps a connection up until ctx ends.
 func (c *conn) loop(ctx context.Context) {
-	const minBackoff = 500 * time.Millisecond
-	backoff := minBackoff
+	b := dialBackoff{rand: rand.Float64}
 	for ctx.Err() == nil {
 		c.welcomed = time.Time{}
 		var err error
@@ -67,18 +67,46 @@ func (c *conn) loop(ctx context.Context) {
 			return
 		}
 		c.log.Warn("disconnected from luxd", "err", err)
-		// A connection that lasted starts the backoff over: a luxd restart
-		// is met within a second, not after the longest wait.
-		if !c.welcomed.IsZero() && time.Since(c.welcomed) > proto.MaxReconnectWait {
-			backoff = minBackoff
-		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(backoff):
+		case <-time.After(b.wait(time.Now(), c.welcomed)):
 		}
-		backoff = min(backoff*2, proto.MaxReconnectWait)
 	}
+}
+
+const minBackoff = 500 * time.Millisecond
+
+// dialBackoff spaces a runner's attempts to reach luxd: doubling from
+// minBackoff up to MaxReconnectWait, each wait ±20% so the runners of a
+// restarted luxd do not all dial at once (never above MaxReconnectWait).
+//
+// A connection luxd had welcomed starts the schedule over, however short
+// it lasted: a luxd restart is met at 0.5, 1.5, 3.5, 7.5, 15.5 s after
+// the drop (before jitter), not first after the longest wait, which with
+// a dial refused just before luxd listened could outlast a lease
+// (aliveGap). At most once per MaxReconnectWait, so a luxd that welcomes
+// and then drops (or crashes) at once is still backed off from.
+type dialBackoff struct {
+	next      time.Duration
+	lastReset time.Time
+	// rand is in [0, 1).
+	rand func() float64
+}
+
+// wait is how long to wait before the next attempt after a disconnect at
+// now; welcomed is when luxd welcomed the dropped connection (zero: never).
+func (b *dialBackoff) wait(now, welcomed time.Time) time.Duration {
+	if b.next == 0 {
+		b.next = minBackoff
+	}
+	if !welcomed.IsZero() && (b.lastReset.IsZero() || now.Sub(b.lastReset) > proto.MaxReconnectWait) {
+		b.next = minBackoff
+		b.lastReset = now
+	}
+	d := time.Duration(float64(b.next) * (0.8 + 0.4*b.rand()))
+	b.next = min(b.next*2, proto.MaxReconnectWait)
+	return min(d, proto.MaxReconnectWait)
 }
 
 var errUpgradeFailed = errors.New("websocket upgrade failed")
