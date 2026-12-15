@@ -38,14 +38,17 @@ test("cost by member reads luxd's CostSummary rows (key, owner, runs) and asks f
   } finally { await p.done(); }
 });
 
+// luxd answers /v1/costs with these totals; the people routes answer the rest.
+const costsAnswer = (totals: unknown[]) => ({ extra: (path: string) => (path.startsWith("/v1/costs") ? { from: "2026-10-06T00:00:00Z", to: "2026-11-05T00:00:00Z", basis: "list", totals } : undefined) });
+const HOST_FAMILIES = ["compute", "block-storage", "public-ip", "data-transfer"];
+
 for (const [cost, family, nofamily] of [
   ["", [], []],
-  ["compute", ["compute", "block-storage", "public-ip", "data-transfer"], []],
-  ["external", [], ["compute", "block-storage", "public-ip", "data-transfer"]],
+  ["compute", HOST_FAMILIES, []],
+  ["external", [], HOST_FAMILIES],
 ] as const) {
   test(`cost by member obeys Overview's show${cost ? ` (?cost=${cost})` : " (all)"}: it asks luxd for the same families`, async () => {
-    const body = { from: "2026-10-06T00:00:00Z", to: "2026-11-05T00:00:00Z", basis: "list", totals: SERVER_TOTALS };
-    const p = await t.mountAs("viewer", `/?tab=cost${cost ? `&cost=${cost}` : ""}`, <MemberCost />, { extra: (path) => (path.startsWith("/v1/costs") ? body : undefined) });
+    const p = await t.mountAs("viewer", `/?tab=cost${cost ? `&cost=${cost}` : ""}`, <MemberCost />, costsAnswer(SERVER_TOTALS));
     try {
       await p.until(() => p.text().includes("Cost Member"), "rows");
       const call = new URL(`http://x${p.fake.calls.find((c) => c.startsWith("/v1/costs"))!}`);
@@ -57,8 +60,7 @@ for (const [cost, family, nofamily] of [
 }
 
 test("cost by member under ?cost=external with no rows says no external cost, not no cost at all", async () => {
-  const body = { from: "2026-10-06T00:00:00Z", to: "2026-11-05T00:00:00Z", basis: "list", totals: [] };
-  const p = await t.mountAs("viewer", "/?tab=cost&cost=external", <MemberCost />, { extra: (path) => (path.startsWith("/v1/costs") ? body : undefined) });
+  const p = await t.mountAs("viewer", "/?tab=cost&cost=external", <MemberCost />, costsAnswer([]));
   try {
     await p.until(() => p.text().includes("No external cost reported for any member."), "empty state");
   } finally { await p.done(); }
@@ -66,14 +68,13 @@ test("cost by member under ?cost=external with no rows says no external cost, no
 
 test("cost by member refetches when Show changes under it: All, then Compute asks for the host families", async () => {
   const router = await import("../router.tsx");
-  const body = { from: "2026-10-06T00:00:00Z", to: "2026-11-05T00:00:00Z", basis: "list", totals: SERVER_TOTALS };
-  const p = await t.mountAs("viewer", "/?tab=cost", <MemberCost />, { extra: (path) => (path.startsWith("/v1/costs") ? body : undefined) });
+  const p = await t.mountAs("viewer", "/?tab=cost", <MemberCost />, costsAnswer(SERVER_TOTALS));
   const families = () => p.fake.calls.filter((c) => c.startsWith("/v1/costs")).map((c) => new URL(`http://x${c}`).searchParams.getAll("family").join());
   try {
     await p.until(() => p.text().includes("Cost Member"), "rows");
     expect(families()).toEqual([""]);
     await act(async () => router.setSearchParams({ cost: "compute" }));
     await p.until(() => families().length === 2, "a second request");
-    expect(families()[1]).toBe("compute,block-storage,public-ip,data-transfer");
+    expect(families()[1]).toBe(HOST_FAMILIES.join());
   } finally { await p.done(); }
 });
