@@ -36,3 +36,21 @@ test("cost by member reads luxd's CostSummary rows (key, owner, runs) and asks f
     expect(rowText("k ")).toContain("$10.00");
   } finally { await p.done(); }
 });
+
+for (const [cost, family, nofamily] of [
+  ["", [], []],
+  ["compute", ["compute", "block-storage", "public-ip", "data-transfer"], []],
+  ["external", [], ["compute", "block-storage", "public-ip", "data-transfer"]],
+] as const) {
+  test(`cost by member obeys Overview's show${cost ? ` (?cost=${cost})` : " (all)"}: it asks luxd for the same families`, async () => {
+    const body = { from: "2026-10-06T00:00:00Z", to: "2026-11-05T00:00:00Z", basis: "list", totals: SERVER_TOTALS };
+    const p = await t.mountAs("viewer", `/?tab=cost${cost ? `&cost=${cost}` : ""}`, <MemberCost />, { extra: (path) => (path.startsWith("/v1/costs") ? body : undefined) });
+    try {
+      await p.until(() => p.text().includes("Cost Member"), "rows");
+      const call = new URL(`http://x${p.fake.calls.find((c) => c.startsWith("/v1/costs"))!}`);
+      expect(call.searchParams.get("by")).toBe("member");
+      expect(call.searchParams.getAll("family")).toEqual([...family]);
+      expect(call.searchParams.getAll("nofamily")).toEqual([...nofamily]);
+    } finally { await p.done(); }
+  });
+}
