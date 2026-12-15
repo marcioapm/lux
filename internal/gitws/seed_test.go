@@ -2,6 +2,7 @@ package gitws
 
 import (
 	"context"
+	"crypto/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -126,13 +127,15 @@ func TestColdResumeSyncBundlesFromTheCheckout(t *testing.T) {
 	noMirror(t, cold)
 }
 
-// A seeded bundle holds only what the checkout lacks, and the fetch
-// behind it moves about as much: not the repository.
+// A seeded bundle holds only what the checkout lacks, and so does the
+// fetch behind it: it negotiates from base (have <base>), and the pack it
+// receives leaves out the checkout's history, here a 4 MiB blob that does
+// not compress.
 func TestColdResumeSyncFetchesOnlyWhatTheCheckoutLacks(t *testing.T) {
 	bare, _ := remote(t)
 	big := make([]byte, 4<<20)
-	for i := range big {
-		big[i] = byte(i*7919 + i>>9)
+	if _, err := rand.Read(big); err != nil {
+		t.Fatal(err)
 	}
 	base := pushCommit(t, bare, "big.bin", string(big))
 	dir := filepath.Join(t.TempDir(), "r")
@@ -142,9 +145,19 @@ func TestColdResumeSyncFetchesOnlyWhatTheCheckoutLacks(t *testing.T) {
 	tip := pushCommit(t, bare, "n.txt", "new\n")
 	cold := New(t.TempDir())
 	bundle := filepath.Join(t.TempDir(), "r.bundle")
+	packets, pack := filepath.Join(t.TempDir(), "packets"), filepath.Join(t.TempDir(), "pack")
+	t.Setenv("GIT_TRACE_PACKET", packets)
+	t.Setenv("GIT_TRACE_PACKFILE", pack)
 	tg, err := cold.SyncBundleFrom(context.Background(), Repo{Tenant: "t", Name: "r", URL: bare, Ref: "main"}, base, dir, bundle)
 	if err != nil || !tg.Seeded || tg.Commit != tip {
 		t.Fatalf("%+v %v", tg, err)
+	}
+	if tr, _ := os.ReadFile(packets); !strings.Contains(string(tr), "fetch> have "+base) {
+		t.Fatalf("the fetch did not negotiate from base %s:\n%s", base, tr)
+	}
+	// The fetched pack: what the remote sent, the network's cost.
+	if n := dirSize(t, pack); n == 0 || n > 64<<10 {
+		t.Fatalf("fetched pack %d bytes", n)
 	}
 	if n := dirSize(t, bundle); n > 64<<10 {
 		t.Fatalf("bundle %d bytes", n)

@@ -63,9 +63,9 @@ func TestColdResumeSyncUsesTheRestoredCheckout(t *testing.T) {
 	if m := mirrorsIn(t, f); len(m) != 0 {
 		t.Fatalf("a mirror was made: %v", m)
 	}
-	if n := bundleSize(t, f, args); n > 64<<10 {
-		t.Fatalf("bundle %d bytes", n)
-	}
+	// (What the bundle and its fetch carry: gitws's
+	// TestColdResumeSyncFetchesOnlyWhatTheCheckoutLacks; a.Base == base
+	// above is its prerequisite.)
 	// lux-shim sync, as in the container: the paths are the host's here.
 	a.Path = checkout
 	a.Bundle = filepath.Join(f.p.r.cfg.DataDir, "rt", strings.TrimPrefix(a.Bundle, proto.ShimRunDir+"/"))
