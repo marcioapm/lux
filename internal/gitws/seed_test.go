@@ -315,3 +315,66 @@ func TestColdResumeSyncFallsBackToTheMirror(t *testing.T) {
 		})
 	}
 }
+
+// A repository path is the tenant's: one with a newline in it would make
+// the rest of the line an alternate of the seeded scratch, any object
+// directory on the host (another tenant's mirror, another Run's volume),
+// and the tenant's own remote, advertising a sha found there, would have
+// the bundle carry it. Such a checkout is never seeded from.
+func TestColdResumeSyncRefusesAPathThatWouldAddAlternates(t *testing.T) {
+	ctx := context.Background()
+	// The victim on the host: a checkout with a secret commit.
+	victim := filepath.Join(t.TempDir(), "victim")
+	os.MkdirAll(victim, 0o755)
+	gitRun(t, victim, "init", "-q", "-b", "main")
+	gitRun(t, victim, "commit", "-q", "--allow-empty", "-m", "public")
+	known := gitRun(t, victim, "rev-parse", "HEAD")
+	os.WriteFile(filepath.Join(victim, "secret.txt"), []byte("victim-secret-payload\n"), 0o644)
+	gitRun(t, victim, "add", "secret.txt")
+	gitRun(t, victim, "commit", "-qm", "secret")
+	secret := gitRun(t, victim, "rev-parse", "HEAD")
+	// The attacker's checkout: path x\n<victim>, a real repository there,
+	// and x a directory of its own volume (the alternates' first line).
+	root := t.TempDir()
+	dir := filepath.Join(root, "x\n"+victim)
+	os.MkdirAll(dir, 0o755)
+	os.MkdirAll(filepath.Join(root, "x"), 0o755)
+	gitRun(t, dir, "init", "-q", "-b", "main")
+	if objects := filepath.Join(dir, ".git", "objects"); objects != filepath.Join(root, "x")+"\n"+filepath.Join(victim, ".git", "objects") {
+		t.Fatalf("objects %q", objects)
+	}
+	// The attacker's remote advertises the victim's secret commit.
+	bare := filepath.Join(t.TempDir(), "attacker.git")
+	gitRun(t, filepath.Dir(bare), "init", "-q", "--bare", "-b", "main", bare)
+	os.WriteFile(filepath.Join(bare, "refs", "heads", "main"), []byte(secret+"\n"), 0o644)
+	cold := New(t.TempDir())
+	bundle := filepath.Join(t.TempDir(), "r.bundle")
+	tg, err := cold.SyncBundleFrom(ctx, Repo{Tenant: "attacker", Name: "r", URL: bare, Ref: "main"}, known, dir, bundle)
+	// Whatever was written must not carry the victim's objects.
+	if b, _ := os.ReadFile(bundle); len(b) > 0 {
+		// Unbundled where its prerequisite, the victim's public commit,
+		// is, and nothing else of the victim's.
+		unpacked := filepath.Join(t.TempDir(), "u")
+		gitRun(t, filepath.Dir(unpacked), "init", "-q", "--bare", unpacked)
+		gitRun(t, unpacked, "fetch", "-q", victim, known+":refs/heads/public")
+		if exec.Command("git", "-C", unpacked, "cat-file", "-e", secret).Run() == nil {
+			t.Fatal("the secret is in the unbundling repository already")
+		}
+		gitRun(t, unpacked, "bundle", "unbundle", bundle)
+		if exec.Command("git", "-C", unpacked, "cat-file", "-e", secret).Run() == nil {
+			t.Fatalf("the victim's commit is in the attacker's bundle: %+v %v", tg, err)
+		}
+	}
+	if tg.Seeded {
+		t.Fatalf("seeded from another repository's objects: %+v %v", tg, err)
+	}
+	entries, _ := os.ReadDir(cold.mirrors)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "seed-") {
+			t.Fatalf("left behind: %s", e.Name())
+		}
+	}
+	if _, err := seedable(dir); err != errNotSeedable {
+		t.Fatalf("seedable: %v", err)
+	}
+}

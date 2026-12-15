@@ -661,6 +661,14 @@ func refCandidates(ref string) []string {
 // base to stand for everything below it).
 func seedable(dir string) (string, error) {
 	objects := filepath.Join(dir, ".git", "objects")
+	// It becomes a line of the scratch's objects/info/alternates: a
+	// newline in it would add any object directory on the host (another
+	// tenant's mirror, another Run's volume) as an alternate; git
+	// C-unquotes a line starting with " and skips one starting with #.
+	if !filepath.IsAbs(objects) || strings.ContainsFunc(objects, func(c rune) bool { return c < 0x20 || c == 0x7f }) ||
+		strings.HasPrefix(objects, `"`) || strings.HasPrefix(objects, "#") {
+		return "", errNotSeedable
+	}
 	for _, d := range []string{filepath.Join(dir, ".git"), objects} {
 		if fi, err := os.Lstat(d); err != nil || !fi.IsDir() {
 			return "", errNotSeedable
