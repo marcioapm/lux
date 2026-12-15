@@ -3,9 +3,12 @@ package gitws
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -166,7 +169,9 @@ func TestColdResumeSyncFetchesOnlyWhatTheCheckoutLacks(t *testing.T) {
 }
 
 // The checkout is the workload's: on a cold host its hooks and config
-// never run or apply (git is never run in it, nor asked for its refs), its
+// never run or apply (git is never run in it, nor asked for its refs), the
+// token is in no command line and no config file (the remote is a path,
+// so the header itself is never sent: only where git got it from), its
 // refs are never taken for the remote's, and nothing of it reaches the
 // host's mirror, which the tenant's other Runs clone from.
 func TestColdResumeSyncTrustsNothingInTheCheckout(t *testing.T) {
@@ -199,11 +204,20 @@ func TestColdResumeSyncTrustsNothingInTheCheckout(t *testing.T) {
 	}
 	os.Remove(marker)
 	// Every git the runner runs traced: none may be in the checkout.
-	trace := filepath.Join(t.TempDir(), "trace")
+	// GIT_TRACE has each command's argv; GIT_TRACE_SETUP each one's
+	// directory and worktree; trace2 each one's repository, argv, and
+	// where http.extraHeader (the token) came from.
+	traces := t.TempDir()
+	trace, setup, events := filepath.Join(traces, "trace"), filepath.Join(traces, "setup"), filepath.Join(traces, "events")
 	t.Setenv("GIT_TRACE", trace)
+	t.Setenv("GIT_TRACE_SETUP", setup)
+	t.Setenv("GIT_TRACE2_EVENT", events)
+	t.Setenv("GIT_TRACE2_CONFIG_PARAMS", "http.extraheader")
+	const token = "s3cr3t-token"
+	auth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
 
 	bundle := filepath.Join(t.TempDir(), "r.bundle")
-	tg, err := cold.SyncBundleFrom(ctx, Repo{Tenant: "t", Name: "r", URL: bare, Ref: "main", Token: "s3cr3t-token"}, base, dir, bundle)
+	tg, err := cold.SyncBundleFrom(ctx, Repo{Tenant: "t", Name: "r", URL: bare, Ref: "main", Token: token}, base, dir, bundle)
 	if err != nil || !tg.Seeded || tg.Commit != tip || tg.Branch != "main" || tg.Base != base {
 		t.Fatalf("seeded: %+v %v (evil %s)", tg, err, evil)
 	}
@@ -218,19 +232,66 @@ func TestColdResumeSyncTrustsNothingInTheCheckout(t *testing.T) {
 		if strings.Contains(l, gd) && !strings.Contains(l, " true "+gd) && !strings.Contains(l, "/true "+gd) {
 			t.Fatalf("git ran in the checkout: %s", l)
 		}
+		if strings.Contains(l, token) || strings.Contains(l, auth) {
+			t.Fatalf("the token is in a command line: %s", l)
+		}
 	}
 	if !strings.Contains(string(tr), "ls-remote") || strings.Contains(string(tr), "for-each-ref") {
 		t.Fatalf("trace:\n%s", tr)
 	}
+	// No git's directory, worktree or repository is the checkout or in it.
+	in := func(p string) bool { return p == dir || strings.HasPrefix(p, dir+"/") }
+	su, _ := os.ReadFile(setup)
+	if !strings.Contains(string(su), "setup: cwd: ") {
+		t.Fatalf("setup trace:\n%s", su)
+	}
+	for _, l := range strings.Split(string(su), "\n") {
+		if _, v, ok := strings.Cut(l, "setup: "); ok && strings.Contains(v, dir) {
+			t.Fatalf("git ran in the checkout: %s", l)
+		}
+	}
+	ev, _ := os.ReadFile(events)
+	fromCommand := 0
+	for _, l := range strings.Split(string(ev), "\n") {
+		var e struct {
+			Event, Worktree, Scope, Param, Value string
+			Argv                                 []string
+		}
+		if json.Unmarshal([]byte(l), &e) != nil {
+			continue
+		}
+		switch {
+		case e.Event == "def_repo" && in(e.Worktree):
+			t.Fatalf("git ran in the checkout: %s", l)
+		case e.Event == "start" && slices.ContainsFunc(e.Argv, func(a string) bool {
+			return strings.Contains(a, token) || strings.Contains(a, auth)
+		}):
+			t.Fatalf("the token is in a command line: %s", l)
+		case e.Event == "def_param" && strings.Contains(e.Value, auth):
+			// The token reaches git as a one-off setting of the command's
+			// environment, never from a config file (the scratch's or any).
+			if e.Scope != "command" {
+				t.Fatalf("the token is in a config file: %s", l)
+			}
+			fromCommand++
+		}
+	}
+	// (def_repo is only for a repository with a worktree: none of the
+	// runner's has one, the checkout does.)
+	if !strings.Contains(string(ev), `"event":"start"`) || fromCommand == 0 {
+		t.Fatalf("trace2: no command, or not the token's http.extraHeader:\n%s", ev)
+	}
+	for _, v := range []string{"GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE2_EVENT", "GIT_TRACE2_CONFIG_PARAMS"} {
+		os.Unsetenv(v)
+	}
 	// No credential in anything the workload can read: the bundle, its
 	// .git.
-	if b, _ := os.ReadFile(bundle); strings.Contains(string(b), "s3cr3t") {
+	if b, _ := os.ReadFile(bundle); strings.Contains(string(b), token) || strings.Contains(string(b), auth) {
 		t.Fatal("the token is in the bundle")
 	}
 	if heads := gitRun(t, filepath.Dir(bundle), "bundle", "list-heads", bundle); heads != tip+" refs/lux/sync" {
 		t.Fatalf("heads: %q", heads)
 	}
-	os.Unsetenv("GIT_TRACE")
 	noMirror(t, cold)
 
 	// Another Run of the tenant on this host: its mirror is the remote's
