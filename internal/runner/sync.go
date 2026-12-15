@@ -161,10 +161,10 @@ func (p *placement) prepareSyncFrom(ctx context.Context, sp spec.RunSpec, refs [
 				}
 			}
 			t, berr := p.r.git.SyncBundleFrom(ctx, r, bases[ref.Repo], checkout, filepath.Join(rt, syncDir, sub, name))
-			if berr == nil && t.Seeded {
-				p.logf("sync bundled from the restored checkout, no mirror on this host", "repo", ref.Repo)
-			}
 			if berr == nil {
+				if t.Seeded {
+					p.logf("sync bundled from the restored checkout, no mirror on this host", "repo", ref.Repo)
+				}
 				args.Repos = append(args.Repos, proto.SyncRepo{Name: ref.Repo, Path: repo.Path, Ref: ref.Ref, Mode: ref.Mode, Commit: t.Commit,
 					Branch: t.Branch, Bundle: proto.ShimRunDir + "/" + syncDir + "/" + sub + "/" + name, Base: t.Base})
 				continue
