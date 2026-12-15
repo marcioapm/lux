@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { act } from "react";
 import { withDom } from "../testDom.ts";
 let MemberCost: typeof import("./MemberCost.tsx").MemberCost;
 let t: typeof import("../peopleTesting.tsx");
@@ -54,3 +55,25 @@ for (const [cost, family, nofamily] of [
     } finally { await p.done(); }
   });
 }
+
+test("cost by member under ?cost=external with no rows says no external cost, not no cost at all", async () => {
+  const body = { from: "2026-10-06T00:00:00Z", to: "2026-11-05T00:00:00Z", basis: "list", totals: [] };
+  const p = await t.mountAs("viewer", "/?tab=cost&cost=external", <MemberCost />, { extra: (path) => (path.startsWith("/v1/costs") ? body : undefined) });
+  try {
+    await p.until(() => p.text().includes("No external cost reported for any member."), "empty state");
+  } finally { await p.done(); }
+});
+
+test("cost by member refetches when Show changes under it: All, then Compute asks for the host families", async () => {
+  const router = await import("../router.tsx");
+  const body = { from: "2026-10-06T00:00:00Z", to: "2026-11-05T00:00:00Z", basis: "list", totals: SERVER_TOTALS };
+  const p = await t.mountAs("viewer", "/?tab=cost", <MemberCost />, { extra: (path) => (path.startsWith("/v1/costs") ? body : undefined) });
+  const families = () => p.fake.calls.filter((c) => c.startsWith("/v1/costs")).map((c) => new URL(`http://x${c}`).searchParams.getAll("family").join());
+  try {
+    await p.until(() => p.text().includes("Cost Member"), "rows");
+    expect(families()).toEqual([""]);
+    await act(async () => router.setSearchParams({ cost: "compute" }));
+    await p.until(() => families().length === 2, "a second request");
+    expect(families()[1]).toBe("compute,block-storage,public-ip,data-transfer");
+  } finally { await p.done(); }
+});
