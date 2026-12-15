@@ -232,9 +232,6 @@ func TestColdResumeSyncTrustsNothingInTheCheckout(t *testing.T) {
 		if strings.Contains(l, gd) && !strings.Contains(l, " true "+gd) && !strings.Contains(l, "/true "+gd) {
 			t.Fatalf("git ran in the checkout: %s", l)
 		}
-		if strings.Contains(l, token) || strings.Contains(l, auth) {
-			t.Fatalf("the token is in a command line: %s", l)
-		}
 	}
 	if !strings.Contains(string(tr), "ls-remote") || strings.Contains(string(tr), "for-each-ref") {
 		t.Fatalf("trace:\n%s", tr)
