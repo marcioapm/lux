@@ -1089,14 +1089,18 @@ starts:
    The `url` must be `http://` or `https://` with a host: not a local path,
    `file://`, `ssh://`, `git@host:…`, `git://` or `ext::`. The runner
    only sends credentials as an HTTP header, and it runs git on the host.
-   The host must not be `localhost`, a loopback, link-local or unspecified
-   address (`127.0.0.1`, `::1`, `169.254.169.254`, `fe80::…`, `0.0.0.0`),
-   and an IPv4 host must be a dotted quad: the runner fetches from the host
-   itself, outside the Run's egress rules. Private addresses
-   (`10.0.0.5:8080`) are fine. Such a `url` is a 422 `invalid_spec` naming
-   `git.repositories[i].url`. The runner checks it again and refuses
-   every other git transport, so a Run stored before this rule fails that
-   repository's clone, sync or push instead.
+   Hostnames must be ASCII (use Punycode for internationalized names).
+   Use the final repository URL: the runner's Git commands do not follow
+   HTTP redirects. If a repository has moved, configure its new URL directly.
+   The host must not be `localhost`, and literal loopback, link-local or
+   unspecified addresses (`127.0.0.1`, `::1`, `169.254.169.254`, `fe80::…`,
+   `0.0.0.0`) are refused. An IPv4 host must be a dotted quad. Private
+   addresses (`10.0.0.5:8080`) are allowed. These literal-address checks
+   do not enforce policy on the IPs a hostname resolves to. The runner
+   fetches from the host, outside the Run's egress rules. An invalid `url`
+   is a 422 `invalid_spec` naming `git.repositories[i].url`. The runner
+   checks it again and refuses every other git transport, so a Run stored
+   before these rules fails that repository's clone, sync or push instead.
 4. On a **resume**, the checkout is already on the restored volume and is
    left exactly as the workload left it, unless the resume asks for a
    [sync](#syncing-checkouts).

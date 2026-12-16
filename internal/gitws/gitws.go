@@ -88,10 +88,9 @@ func AllowLocalRemotesInTests() {
 
 // remoteProtocols is GIT_ALLOW_PROTOCOL for every command that talks to a
 // repository's url: git refuses any other transport (file and local
-// paths, ext, fd, ssh, git) for the url itself and for whatever it leads
-// to (a redirect, the remote's http-alternates). Commands on the runner's
-// own repositories (the mirror, scratch repositories, bundles) don't set
-// it: they use the local transport.
+// paths, ext, fd, ssh, git) for the url itself and for any HTTP alternates.
+// Commands on the runner's own repositories (the mirror, scratch repositories,
+// bundles) don't set it: they use the local transport.
 const remoteProtocols = "http:https"
 
 // checkRemote is why the runner will not fetch from or push to u, or nil:
@@ -103,7 +102,7 @@ func (m *Manager) checkRemote(name, u string) error {
 		problem = ""
 	}
 	if problem != "" {
-		return fmt.Errorf("repository %s: url %s refused: %s", name, Scrub(u), problem)
+		return fmt.Errorf("repository %s: remote URL refused: %s", name, problem)
 	}
 	return nil
 }
@@ -222,9 +221,14 @@ func git(ctx context.Context, dir, token string, args ...string) (string, error)
 	return runGit(ctx, dir, token, "", args...)
 }
 
-// runGit is git, with GIT_ALLOW_PROTOCOL=allow unless allow is "".
+// runGit is git, with the remote transport allow-list and redirects off
+// unless allow is empty (an internal local command).
 func runGit(ctx context.Context, dir, token, allow string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null"}, args...)...)
+	config := []string{"-c", "core.hooksPath=/dev/null"}
+	if allow != "" {
+		config = append(config, "-c", "http.followRedirects=false")
+	}
+	cmd := exec.CommandContext(ctx, "git", append(config, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/bin/false", "LC_ALL=C",
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")

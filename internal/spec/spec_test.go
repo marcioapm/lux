@@ -447,6 +447,30 @@ func TestGitURLMustBeHTTPToAnotherHost(t *testing.T) {
 	}
 }
 
+func TestGitRemoteHostnameMustBeASCII(t *testing.T) {
+	for _, c := range []struct {
+		name, url, problem string
+	}{
+		{"ASCII", "https://repo.test/café.git", ""},
+		{"Punycode", "https://xn--caf-dma.test/caf%C3%A9.git", ""},
+		{"Unicode", "https://café.test/project.git", "the host must be ASCII: use Punycode for internationalized names"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := RunSpec{Image: Image{Ref: "x"}, Workload: Workload{Command: []string{"true"}},
+				Volumes: []Volume{{Name: "workspace", Path: "/workspace"}},
+				Git:     &Git{Repositories: []Repository{{Name: "r", URL: c.url}}}}
+			err := s.Normalize(BuiltinDefaults)
+			if c.problem == "" {
+				if err != nil || s.Git.Repositories[0].URL != c.url {
+					t.Fatalf("Normalize: URL = %q, err = %v", s.Git.Repositories[0].URL, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "git.repositories[0].url: "+c.problem) {
+				t.Fatalf("Normalize: want %q, got %v", c.problem, err)
+			}
+		})
+	}
+}
+
 func TestMCPServers(t *testing.T) {
 	tok := []MCPHeader{{Name: "Authorization", Secret: "MCP_TOKEN"}}
 	base := func(net Network, servers ...MCPServer) RunSpec {

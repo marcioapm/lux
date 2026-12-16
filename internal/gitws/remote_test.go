@@ -2,11 +2,10 @@ package gitws
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +38,23 @@ func gitLog(t *testing.T) string {
 	return log
 }
 
+// gitStub records the transport allow-list and exact arguments without
+// executing Git, even if a validation check regresses.
+func gitStub(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	log := filepath.Join(bin, "git.log")
+	script := `#!/bin/sh
+printf '%s\n' "${GIT_ALLOW_PROTOCOL-unset}" "$@" >> "$LUX_TEST_GIT_LOG"
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("LUX_TEST_GIT_LOG", log)
+	return log
+}
+
 func logLines(t *testing.T, log string) []string {
 	b, err := os.ReadFile(log)
 	if err != nil && !os.IsNotExist(err) {
@@ -59,19 +75,16 @@ func TestARemoteNotHTTPToAnotherHostIsRefusedBeforeGit(t *testing.T) {
 	}
 	bundle := filepath.Join(t.TempDir(), "push.bundle")
 	gitIn(t, checkout, "bundle", "create", "-q", bundle, "HEAD")
-	marker := filepath.Join(t.TempDir(), "ran")
-	log := gitLog(t)
-	for _, u := range []string{bare, "file://" + bare, "../" + filepath.Base(bare), "ext::sh -c touch% " + marker, "fd::3",
+	log := gitStub(t)
+	for _, u := range []string{bare, "file://" + bare, "../" + filepath.Base(bare), "ext::unused", "fd::3",
 		"ssh://h/x", "git://h/x", "git@h:x", "http://127.0.0.1:1/x.git", "http://localhost/x.git", "http://[::1]/x.git",
-		"http://169.254.169.254/x.git", "https:///nohost"} {
+		"http://169.254.169.254/x.git", "https:///nohost", "https://café.test/project.git"} {
 		m := strict(t)
 		r := Repo{Tenant: "t", Name: "r", URL: u, Ref: "main", Token: "tok-secret"}
-		// Refused at once; if git did run, an unreachable host fails it
-		// in seconds, not the test binary's timeout.
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		check := func(what string, err error) {
 			t.Helper()
-			if err == nil || !strings.Contains(err.Error(), "repository r: url ") || !strings.Contains(err.Error(), "refused") {
+			if err == nil || !strings.HasPrefix(err.Error(), "repository r: remote URL refused: ") {
 				t.Errorf("%s %q: want refused, got %v", what, u, err)
 			}
 		}
@@ -87,9 +100,6 @@ func TestARemoteNotHTTPToAnotherHostIsRefusedBeforeGit(t *testing.T) {
 		}
 		if lines := logLines(t, log); len(lines) > 0 {
 			t.Errorf("%q: git ran: %q", u, lines)
-		}
-		if _, err := os.Stat(marker); err == nil {
-			t.Fatalf("%q: ext:: ran its command", u)
 		}
 		if entries, _ := os.ReadDir(m.mirrors); len(entries) > 0 {
 			t.Errorf("%q: left in the mirrors directory: %v", u, entries)
@@ -198,20 +208,58 @@ func TestRemoteProtocolsRefuseTheFileTransport(t *testing.T) {
 	}
 }
 
-// git follows an http redirect only to http(s): a remote redirecting the
-// runner to file:// (or another transport) is not followed.
-func TestARedirectToAnotherTransportIsNotFollowed(t *testing.T) {
-	bare, _ := remote(t)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "file://"+bare+strings.TrimPrefix(r.URL.Path, "/x.git"), http.StatusFound)
-	}))
-	defer srv.Close()
-	m := New(t.TempDir()) // takes the loopback url; GIT_ALLOW_PROTOCOL as a runner's, plus file
-	_, err := m.Materialize(context.Background(), Repo{Tenant: "t", Name: "r", URL: srv.URL + "/x.git", Ref: "main"}, filepath.Join(t.TempDir(), "r"))
-	if err == nil || !strings.Contains(err.Error(), `Protocol "file" disabled (in redirect)`) {
-		t.Fatalf("want git to refuse the redirect, got %v", err)
+func TestRemoteRefusalOmitsStoredURL(t *testing.T) {
+	m := strict(t)
+	log := gitStub(t)
+	for _, c := range []struct {
+		name, url, reason string
+	}{
+		{"malformed", "https://user:dummy-password@repo.test:bad/project.git?token=dummy-query", "malformed HTTP(S) URL: invalid URL syntax"},
+		{"missing host", "https:///dummy-path", "malformed HTTP(S) URL: missing host"},
+		{"unsupported", "ssh://repo.test/dummy-path", "need an http or https URL (no local path, file://, ssh, git:// or ext::)"},
+		{"credentials", "https://user:dummy-password@repo.test/project.git", "must not carry credentials: use credential: <secret name>"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := Repo{Tenant: "t", Name: "project", URL: c.url, Ref: "main", Token: "dummy-token"}
+			_, err := m.Materialize(context.Background(), r, filepath.Join(t.TempDir(), "checkout"))
+			if want := "repository project: remote URL refused: " + c.reason; err == nil || err.Error() != want {
+				t.Errorf("want %q, got %v", want, err)
+			}
+		})
 	}
-	if entries, _ := os.ReadDir(m.mirrors); len(entries) > 0 {
-		t.Fatalf("left in the mirrors directory: %v", entries)
+	if lines := logLines(t, log); len(lines) != 0 {
+		t.Fatalf("Git should not have been invoked: %q", lines)
+	}
+}
+
+func TestOnlyRemoteCommandsDisableHTTPRedirects(t *testing.T) {
+	m := strict(t)
+	t.Setenv("GIT_ALLOW_PROTOCOL", "inherited")
+	log := gitStub(t)
+	ctx, dir := context.Background(), t.TempDir()
+	const remote = "https://repo.test/project.git"
+	for _, args := range [][]string{
+		{"clone", "--mirror", "--quiet", remote, "mirror.git"},
+		{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--prune", remote},
+		{"ls-remote", remote, "HEAD"},
+		{"push", "--porcelain", remote, "refs/lux/push:refs/heads/work"},
+	} {
+		if _, err := m.remoteGit(ctx, dir, "dummy-token", "project", remote, args...); err != nil {
+			t.Fatal(err)
+		}
+		want := append([]string{"http:https", "-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false"}, args...)
+		if got := logLines(t, log); !slices.Equal(got, want) {
+			t.Fatalf("remote Git: got %q; want %q", got, want)
+		}
+		if err := os.Remove(log); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := git(ctx, dir, "", "clone", "mirror.git", "checkout"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"inherited", "-c", "core.hooksPath=/dev/null", "clone", "mirror.git", "checkout"}
+	if got := logLines(t, log); !slices.Equal(got, want) {
+		t.Fatalf("local Git: got %q; want %q", got, want)
 	}
 }

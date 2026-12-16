@@ -1282,23 +1282,37 @@ func runnerLocalIP(ip netip.Addr) bool {
 // the Run's egress rules, and passes credentials only as an HTTP header:
 // so http or https only (not a path or file://, which read the host's own
 // repositories; not ext::, which runs a command; not ssh or git), with a
-// host that is not the runner's own (localhost, a loopback, link-local or
-// unspecified address). Used by Normalize and again by the runner, for
-// specs stored before this rule.
+// host that is not literally localhost or a loopback, link-local or
+// unspecified address. It does not check the IPs a hostname resolves to.
+// Used by Normalize and again by the runner for stored specs.
 func GitRemoteProblem(raw string) string {
-	u, err := url.Parse(raw)
 	// The scheme literally, as git reads it: git picks its transport from
 	// the string, not from what Go makes of it.
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !strings.HasPrefix(raw, u.Scheme+"://") || u.Opaque != "" {
+	if !strings.HasPrefix(raw, "http:") && !strings.HasPrefix(raw, "https:") {
 		return "need an http or https URL (no local path, file://, ssh, git:// or ext::)"
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "malformed HTTP(S) URL: invalid URL syntax"
+	}
+	if !strings.HasPrefix(raw, u.Scheme+"://") || u.Opaque != "" {
+		return "malformed HTTP(S) URL: expected http:// or https:// with a host"
+	}
+	host := u.Hostname()
+	if strings.TrimSuffix(host, ".") == "" {
+		return "malformed HTTP(S) URL: missing host"
 	}
 	if u.User != nil {
 		return "must not carry credentials: use credential: <secret name>"
 	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if host == "" {
-		return "need an http or https URL with a host"
+	// Check before case folding: Go and Git's HTTP client need not
+	// interpret a Unicode hostname the same way.
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return "the host must be ASCII: use Punycode for internationalized names"
+		}
 	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return "the host must not be localhost: the runner fetches from the host itself, outside the Run's egress rules"
 	}
