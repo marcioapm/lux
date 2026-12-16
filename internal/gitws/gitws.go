@@ -97,11 +97,7 @@ const remoteProtocols = "http:https"
 // spec.GitRemoteProblem, checked again here since a stored spec is not
 // normalized again on every resume.
 func (m *Manager) checkRemote(name, u string) error {
-	problem := spec.GitRemoteProblem(u)
-	if problem != "" && m.local.urls && localTestRemote(u) {
-		problem = ""
-	}
-	if problem != "" {
+	if problem := spec.GitRemoteProblem(u); problem != "" && !(m.local.urls && localTestRemote(u)) {
 		return fmt.Errorf("repository %s: remote URL refused: %s", name, problem)
 	}
 	return nil
