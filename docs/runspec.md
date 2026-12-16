@@ -1098,9 +1098,15 @@ starts:
    addresses (`10.0.0.5:8080`) are allowed. These literal-address checks
    do not enforce policy on the IPs a hostname resolves to. The runner
    fetches from the host, outside the Run's egress rules. An invalid `url`
-   is a 422 `invalid_spec` naming `git.repositories[i].url`. The runner
-   checks it again and refuses every other git transport, so a Run stored
-   before these rules fails that repository's clone, sync or push instead.
+   is a 422 `invalid_spec` naming `git.repositories[i].url`. A Run stored
+   before these rules may carry such a `url`. A resume that validates the
+   stored spec again (one that adds repositories, or declares or removes
+   secrets) is refused with that 422 before any Git work. Otherwise the
+   runner checks the `url` again before any Git command that talks to it,
+   and allows only the http and https transports, so that repository's
+   clone from its remote, sync or push fails. A checkout made from a
+   checkpoint, or already on the volume, needs no remote and is kept; a
+   sync or push of it fails.
 4. On a **resume**, the checkout is already on the restored volume and is
    left exactly as the workload left it, unless the resume asks for a
    [sync](#syncing-checkouts).
