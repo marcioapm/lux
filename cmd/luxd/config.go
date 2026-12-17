@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"net"
 	"net/netip"
@@ -169,7 +170,19 @@ type config struct {
 		} `toml:"ecr"`
 		// Grants: in the environment, a JSON array of {owner, tenants}.
 		Grants []registryGrant `toml:"grants" env:"LUX_REGISTRY_GRANTS"`
+		// Integrations: each integration's registry.access ceiling, by
+		// name; in the environment, a JSON object of the same.
+		Integrations map[string]registryIntegration `toml:"integrations" env:"LUX_REGISTRY_INTEGRATIONS"`
 	} `toml:"registry"`
+}
+
+// registryIntegration is one [registry.integrations.<name>].
+type registryIntegration struct {
+	ServiceAccountID string   `toml:"service_account_id" json:"service_account_id"`
+	RepoPrefix       string   `toml:"repo_prefix" json:"repo_prefix"`
+	Read             []string `toml:"read" json:"read"`
+	Push             []string `toml:"push" json:"push"`
+	ContainerRoleARN string   `toml:"container_role_arn" json:"container_role_arn"`
 }
 
 // registryGrant is one [[registry.grants]]; nil tenants is every tenant.
@@ -521,6 +534,24 @@ func setField(v reflect.Value, s string) error {
 			}
 		}
 		v.Set(reflect.ValueOf(list))
+	case reflect.Map:
+		if v.Type() != reflect.TypeFor[map[string]registryIntegration]() {
+			return fmt.Errorf("unsupported kind %s", v.Kind())
+		}
+		dec := json.NewDecoder(strings.NewReader(s))
+		dec.DisallowUnknownFields()
+		m := map[string]registryIntegration{}
+		if err := dec.Decode(&m); err != nil {
+			return err
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			return errors.New("expected one JSON object")
+		}
+		if m == nil {
+			return errors.New("expected a JSON object, not null")
+		}
+		v.Set(reflect.ValueOf(m))
 	case reflect.Float64:
 		n, err := strconv.ParseFloat(s, 64)
 		if err != nil {
@@ -878,7 +909,7 @@ var registryProviders = []string{"ecr"}
 func (c config) registryProblems() []string {
 	r := c.Registry
 	ecrSet := r.ECR.Region != "" || r.ECR.PullRoleARN != ""
-	if r.Provider == "" && r.Host == "" && !ecrSet && len(r.Grants) == 0 {
+	if r.Provider == "" && r.Host == "" && !ecrSet && len(r.Grants) == 0 && r.Integrations == nil {
 		return nil
 	}
 	var problems []string
@@ -927,7 +958,57 @@ func (c config) registryProblems() []string {
 	case ecrSet:
 		problems = append(problems, fmt.Sprintf("registry.ecr (LUX_REGISTRY_ECR_*) is set, but registry.provider is %q: [registry.ecr] is only for provider ecr", r.Provider))
 	}
+	return append(problems, c.registryIntegrationProblems()...)
+}
+
+// registryIntegrationProblems checks [registry.integrations]: each a
+// usable ceiling under provider ecr, one per service account, names that
+// are TOML-safe keys.
+func (c config) registryIntegrationProblems() []string {
+	r := c.Registry
+	if r.Integrations == nil {
+		return nil
+	}
+	const key = "registry.integrations (LUX_REGISTRY_INTEGRATIONS)"
+	var problems []string
+	if len(r.Integrations) == 0 {
+		problems = append(problems, key+": empty; remove it to turn registry access off")
+	}
+	if r.Provider != "ecr" {
+		problems = append(problems, key+": needs registry.provider ecr")
+	}
+	byAccount := map[string]string{}
+	for _, name := range slices.Sorted(maps.Keys(r.Integrations)) {
+		in := r.Integrations[name]
+		k := "registry.integrations." + name
+		if !registryOwnerRe.MatchString(name) {
+			problems = append(problems, fmt.Sprintf("%s: the name: want lowercase letters, digits, '.', '_' or '-'", k))
+		}
+		if in.Read == nil {
+			problems = append(problems, k+".read is required (it may be [])")
+		}
+		if in.Push == nil {
+			problems = append(problems, k+".push is required (it may be [])")
+		}
+		if other, dup := byAccount[in.ServiceAccountID]; dup && in.ServiceAccountID != "" {
+			problems = append(problems, fmt.Sprintf("%s.service_account_id %q: already registry.integrations.%s's; one ceiling per service account", k, in.ServiceAccountID, other))
+		}
+		byAccount[in.ServiceAccountID] = name
+		problems = append(problems, c.serverIntegration(name, in).Problems(k, r.Host)...)
+	}
 	return problems
+}
+
+// serverIntegration is one integration as the server takes it, its
+// ceiling canonical (the lists as written when they are not valid:
+// Problems refuses those).
+func (c config) serverIntegration(name string, in registryIntegration) server.RegistryIntegration {
+	ceiling := spec.RegistryAccess{Read: slices.Clone(in.Read), Push: slices.Clone(in.Push)}
+	if canon, problems := ceiling.Canonical("ceiling"); problems == nil {
+		ceiling = canon
+	}
+	return server.RegistryIntegration{Name: name, ServiceAccountID: in.ServiceAccountID, RepoPrefix: in.RepoPrefix,
+		ContainerRoleARN: in.ContainerRoleARN, Ceiling: ceiling}
 }
 
 // registryConfig is [registry] as the server takes it, with its provider's
@@ -948,6 +1029,12 @@ func (c config) registryConfig() server.RegistryConfig {
 			tenants = []string{"*"}
 		}
 		out.Grants = append(out.Grants, server.RegistryGrant{Owner: g.Owner, Tenants: slices.Clone(tenants)})
+	}
+	if len(r.Integrations) > 0 {
+		out.Region = r.ECR.Region
+	}
+	for _, name := range slices.Sorted(maps.Keys(r.Integrations)) {
+		out.Integrations = append(out.Integrations, c.serverIntegration(name, r.Integrations[name]))
 	}
 	return out
 }
