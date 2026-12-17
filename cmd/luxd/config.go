@@ -924,7 +924,10 @@ func (c config) registryProblems() []string {
 	} else if !spec.ValidRegistry(r.Host) {
 		problems = append(problems, fmt.Sprintf("registry.host (LUX_REGISTRY_HOST) %q: want a registry host with an optional port, lowercase, no scheme or path", r.Host))
 	}
-	if len(r.Grants) == 0 {
+	// Integrations alone (ceilings, no pull grants) leave pull credentials
+	// off: no grant, and no pull role, is needed for them.
+	ceilingsOnly := len(r.Grants) == 0 && r.Integrations != nil
+	if len(r.Grants) == 0 && !ceilingsOnly {
 		problems = append(problems, "registry.grants (LUX_REGISTRY_GRANTS): at least one grant is required")
 	}
 	owners := map[string]bool{}
@@ -949,8 +952,14 @@ func (c config) registryProblems() []string {
 		}
 	}
 	switch {
+	case r.Provider == "ecr" && !ecrSet && ceilingsOnly:
+		problems = append(problems, "registry.ecr is required for provider ecr: [registry.ecr] region (LUX_REGISTRY_ECR_REGION)")
 	case r.Provider == "ecr" && !ecrSet:
 		problems = append(problems, "registry.ecr is required for provider ecr: [registry.ecr] region and pull_role_arn (LUX_REGISTRY_ECR_REGION, LUX_REGISTRY_ECR_PULL_ROLE_ARN)")
+	case r.Provider == "ecr" && ceilingsOnly && r.ECR.PullRoleARN == "":
+		if r.Host != "" {
+			problems = append(problems, server.ECRConfig{Region: r.ECR.Region}.HostProblems(r.Host)...)
+		}
 	case r.Provider == "ecr":
 		if r.Host != "" {
 			problems = append(problems, server.ECRConfig{Region: r.ECR.Region, PullRoleARN: r.ECR.PullRoleARN}.Problems(r.Host, ownerList)...)
@@ -1013,15 +1022,20 @@ func (c config) serverIntegration(name string, in registryIntegration) server.Re
 
 // registryConfig is [registry] as the server takes it, with its provider's
 // token source; tenants default to every tenant. Off: the zero value.
+// Without grants, pull credentials stay off (no host, no source) and only
+// the integrations' ceilings and region are set.
 func (c config) registryConfig() server.RegistryConfig {
 	r := c.Registry
 	if r.Host == "" {
 		return server.RegistryConfig{}
 	}
-	out := server.RegistryConfig{Host: r.Host}
-	switch r.Provider {
-	case "ecr":
-		out.Source = server.NewECRSource(server.ECRConfig{Region: r.ECR.Region, PullRoleARN: r.ECR.PullRoleARN})
+	var out server.RegistryConfig
+	if len(r.Grants) > 0 {
+		out.Host = r.Host
+		switch r.Provider {
+		case "ecr":
+			out.Source = server.NewECRSource(server.ECRConfig{Region: r.ECR.Region, PullRoleARN: r.ECR.PullRoleARN})
+		}
 	}
 	for _, g := range r.Grants {
 		tenants := g.Tenants

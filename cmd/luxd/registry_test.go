@@ -132,6 +132,7 @@ func TestRegistryConfigInvalid(t *testing.T) {
 		"region mismatch":    {sub(`region = "eu-west-1"`, `region = "us-east-1"`), "", "registry.ecr.region (LUX_REGISTRY_ECR_REGION) \"us-east-1\": registry.host is in eu-west-1"},
 		"env region":         {goodRegistry, "LUX_REGISTRY_ECR_REGION=us-east-1", "registry.ecr.region (LUX_REGISTRY_ECR_REGION) \"us-east-1\""},
 		"arn shape":          {sub(`arn:aws:iam::123456789012:role/lux-registry-pull`, `lux-registry-pull`), "", "registry.ecr.pull_role_arn"},
+		"pull role missing":  {sub("pull_role_arn = \"arn:aws:iam::123456789012:role/lux-registry-pull\"\n", ""), "", "registry.ecr.pull_role_arn (LUX_REGISTRY_ECR_PULL_ROLE_ARN) \"\""},
 		"arn not a role":     {sub(`:role/lux-registry-pull`, `:user/lux`), "", "registry.ecr.pull_role_arn"},
 		"env arn":            {goodRegistry, "LUX_REGISTRY_ECR_PULL_ROLE_ARN=nope", "registry.ecr.pull_role_arn (LUX_REGISTRY_ECR_PULL_ROLE_ARN) \"nope\""},
 		"owner uppercase":    {sub(`owner = "acme"`, `owner = "Acme"`), "", "registry.grants[0].owner"},
@@ -234,6 +235,67 @@ func TestRegistryIntegrationsConfig(t *testing.T) {
 	}
 	if got := c.registryConfig().Integrations; len(got) != 1 || got[0].Name != "x" || got[0].ServiceAccountID != "sa_x" {
 		t.Fatalf("env: %+v", got)
+	}
+}
+
+// Ceilings alone need only the provider, host and region: no grant, no
+// pull role, and pull credentials stay off (no host, no token source),
+// as with no [registry] at all.
+func TestRegistryIntegrationsWithoutGrants(t *testing.T) {
+	registryEnvClear(t)
+	t.Setenv("LUX_REGISTRY_INTEGRATIONS", "")
+	os.Unsetenv("LUX_REGISTRY_INTEGRATIONS")
+	path := filepath.Join(t.TempDir(), "luxd.toml")
+	const ceilingsOnly = `
+[registry]
+provider = "ecr"
+host = "123456789012.dkr.ecr.eu-west-1.amazonaws.com"
+[registry.ecr]
+region = "eu-west-1"
+`
+	if err := os.WriteFile(path, []byte(ceilingsOnly+goodIntegrations), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := c.registryConfig()
+	if got.Host != "" || got.Source != nil || got.Grants != nil {
+		t.Fatalf("pull credentials on without grants: %+v", got)
+	}
+	if got.Region != "eu-west-1" || len(got.Integrations) != 2 {
+		t.Fatalf("integrations %q %+v", got.Region, got.Integrations)
+	}
+
+	// With grants too, the pull side is exactly as without integrations.
+	if err := os.WriteFile(path, []byte(goodRegistry+goodIntegrations), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, err = loadConfig(path); err != nil {
+		t.Fatal(err)
+	}
+	got = c.registryConfig()
+	want := server.RegistryConfig{Host: "123456789012.dkr.ecr.eu-west-1.amazonaws.com",
+		Grants: []server.RegistryGrant{{Owner: "acme", Tenants: []string{"*"}}, {Owner: "team.b", Tenants: []string{"ten_1", "ten_2"}}},
+		Source: server.NewECRSource(server.ECRConfig{Region: "eu-west-1", PullRoleARN: "arn:aws:iam::123456789012:role/lux-registry-pull"}),
+		Region: "eu-west-1", Integrations: got.Integrations}
+	if len(got.Integrations) != 2 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("with grants:\n%+v\nwant\n%+v", got, want)
+	}
+
+	for name, bad := range map[string]struct{ file, want string }{
+		"no region":              {strings.Replace(ceilingsOnly, "[registry.ecr]\nregion = \"eu-west-1\"\n", "", 1) + goodIntegrations, "registry.ecr is required for provider ecr: [registry.ecr] region"},
+		"region mismatch":        {strings.Replace(ceilingsOnly, `region = "eu-west-1"`, `region = "us-east-1"`, 1) + goodIntegrations, `registry.ecr.region (LUX_REGISTRY_ECR_REGION) "us-east-1"`},
+		"grants, no pull role":   {ceilingsOnly + "[[registry.grants]]\nowner = \"acme\"\n" + goodIntegrations, "registry.ecr.pull_role_arn"},
+		"grants, no role or ecr": {strings.Replace(ceilingsOnly, "[registry.ecr]\nregion = \"eu-west-1\"\n", "", 1) + "[[registry.grants]]\nowner = \"acme\"\n" + goodIntegrations, "[registry.ecr] region and pull_role_arn"},
+	} {
+		if err := os.WriteFile(path, []byte(bad.file), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), bad.want) {
+			t.Errorf("%s: error %v, want it to name %q", name, err, bad.want)
+		}
 	}
 }
 

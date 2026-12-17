@@ -46,6 +46,21 @@ type ECRConfig struct {
 // Problems is what makes c unusable for the registry host and owners, each
 // naming its TOML key and variable.
 func (c ECRConfig) Problems(host string, owners []string) []string {
+	problems := c.HostProblems(host)
+	if !ecrRoleRe.MatchString(c.PullRoleARN) {
+		problems = append(problems, fmt.Sprintf("registry.ecr.pull_role_arn (LUX_REGISTRY_ECR_PULL_ROLE_ARN) %q: want arn:<partition>:iam::<account>:role/<name>", c.PullRoleARN))
+	}
+	for i, owner := range owners {
+		if len(owner) > ecrMaxOwner {
+			problems = append(problems, fmt.Sprintf("registry.grants[%d].owner %q: provider ecr allows at most %d characters", i, owner, ecrMaxOwner))
+		}
+	}
+	return problems
+}
+
+// HostProblems is Problems for the host and region only: all that
+// registry integrations need when there are no pull grants.
+func (c ECRConfig) HostProblems(host string) []string {
 	var problems []string
 	m := ecrHostRe.FindStringSubmatch(host)
 	if m == nil {
@@ -56,14 +71,6 @@ func (c ECRConfig) Problems(host string, owners []string) []string {
 		problems = append(problems, "registry.ecr.region (LUX_REGISTRY_ECR_REGION) is required")
 	case m != nil && m[1] != c.Region:
 		problems = append(problems, fmt.Sprintf("registry.ecr.region (LUX_REGISTRY_ECR_REGION) %q: registry.host is in %s", c.Region, m[1]))
-	}
-	if !ecrRoleRe.MatchString(c.PullRoleARN) {
-		problems = append(problems, fmt.Sprintf("registry.ecr.pull_role_arn (LUX_REGISTRY_ECR_PULL_ROLE_ARN) %q: want arn:<partition>:iam::<account>:role/<name>", c.PullRoleARN))
-	}
-	for i, owner := range owners {
-		if len(owner) > ecrMaxOwner {
-			problems = append(problems, fmt.Sprintf("registry.grants[%d].owner %q: provider ecr allows at most %d characters", i, owner, ecrMaxOwner))
-		}
 	}
 	return problems
 }
