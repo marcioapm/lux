@@ -34,6 +34,9 @@ func (in RegistryIntegration) Problems(key, host string) []string {
 	}
 	m := containerRoleRe.FindStringSubmatch(in.ContainerRoleARN)
 	switch {
+	case strings.HasSuffix(host, ".amazonaws.com.cn"):
+		// Compiled ARNs are arn:aws:...; a China host would get them wrong.
+		problems = append(problems, fmt.Sprintf("%s: registry.host %q: integrations support the aws partition only", key, host))
 	case m == nil:
 		problems = append(problems, fmt.Sprintf("%s.container_role_arn %q: want arn:aws:iam::<account>:role/<name>", key, in.ContainerRoleARN))
 	case !strings.HasPrefix(host, m[1]+"."):
