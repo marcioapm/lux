@@ -294,3 +294,28 @@ func TestRegistrySpecNormalize(t *testing.T) {
 		}
 	}
 }
+
+// ECR's 256-character limit on <prefix>/<path>: an exact entry may reach
+// it; a stem/* entry needs room for "/x" after the stem, so its limit is
+// on prefix/stem plus two.
+func TestRegistryNameLength(t *testing.T) {
+	const prefix = "p"
+	pad := func(n int) string { return strings.Repeat("a", n) }
+	for _, c := range []struct {
+		entry string
+		ok    bool
+	}{
+		{pad(254), true},         // p/ + 254 = 256
+		{pad(255), false},        // 257
+		{pad(252) + "/*", true},  // p/ + 252 + /x = 256
+		{pad(253) + "/*", false}, // 257
+	} {
+		problems := RegistryAccess{Read: []string{c.entry}, Push: []string{c.entry}}.RegistryNameProblems("registry.access", prefix)
+		if c.ok != (len(problems) == 0) {
+			t.Errorf("%d-byte entry %q...: problems %v, want ok %t", len(c.entry), c.entry[len(c.entry)-3:], problems, c.ok)
+		}
+		if !c.ok && (len(problems) != 2 || !strings.HasPrefix(problems[0], `registry.access.read "`) || !strings.Contains(problems[0], "longer than ECR's 256-character repository name")) {
+			t.Errorf("problems %v", problems)
+		}
+	}
+}

@@ -69,14 +69,22 @@ func TestRegistryAccessSubmit(t *testing.T) {
 	if got := queryOne[bool](t, s, `SELECT spec ? 'registry' FROM runs WHERE id = $1`, id); got {
 		t.Fatal("stored spec carries registry")
 	}
-	// The list also shows it, and the person in the tenant reads it too.
+	// The person in the tenant reads it too, and GET /v1/runs shows it.
+	const wantJSON = `{"push":["widgets/cache/b"],"read":["base/*","widgets/cache/*"],"revision":0,"serviceAccountId":"sa_gha"}`
 	var raw map[string]any
 	if code := getJSON(t, s, keys["k_ada"], "/v1/runs/"+id, &raw); code != 200 {
 		t.Fatalf("person read: %d", code)
 	}
 	b, _ := json.Marshal(raw["registryAccess"])
-	if string(b) != `{"push":["widgets/cache/b"],"read":["base/*","widgets/cache/*"],"revision":0,"serviceAccountId":"sa_gha"}` {
+	if string(b) != wantJSON {
 		t.Fatalf("registryAccess JSON %s", b)
+	}
+	var list struct{ Runs []map[string]any }
+	if code := getJSON(t, s, keys["k_ada"], "/v1/runs", &list); code != 200 || len(list.Runs) != 1 {
+		t.Fatalf("list: %d %d Runs", code, len(list.Runs))
+	}
+	if b, _ := json.Marshal(list.Runs[0]["registryAccess"]); string(b) != wantJSON {
+		t.Fatalf("list registryAccess JSON %s", b)
 	}
 
 	// Opted in with nothing: valid, recorded as empty lists.
@@ -106,6 +114,7 @@ func TestRegistryAccessSubmit(t *testing.T) {
 
 func TestRegistryAccessRefused(t *testing.T) {
 	s, keys := registryAccessFixture(t, true)
+	keys["k_op"] = operatorKey(t, s, context.Background())
 	ok := `{"read": ["widgets/app"], "push": []}`
 	for name, c := range map[string]struct {
 		key, access string
@@ -115,6 +124,7 @@ func TestRegistryAccessRefused(t *testing.T) {
 		"other account":           {"k_other", ok, 403, "registry_access_denied", "has none"},
 		"same name, other tenant": {"k_t2", ok, 403, "registry_access_denied", "has none"},
 		"person's key":            {"k_ada", ok, 403, "registry_access_denied", "has none"},
+		"operator key":            {"k_op", ok, 403, "registry_access_denied", "has none"},
 		// Sent at read[1], canonical read[0]: quoted by entry, not index.
 		"outside read":       {"k_gha", `{"read": ["widgets/app", "secret/app"], "push": []}`, 403, "registry_access_denied", `registry.access.read "secret/app": outside the integration's read ceiling`},
 		"x/* is not xy/":     {"k_gha", `{"read": ["widgetsx/app"], "push": []}`, 403, "registry_access_denied", "widgetsx/app"},
@@ -127,8 +137,14 @@ func TestRegistryAccessRefused(t *testing.T) {
 		"tag":                {"k_gha", `{"read": ["widgets/app:latest"], "push": []}`, 422, "invalid_spec", "registry.access.read[0]"},
 		"unknown field":      {"k_gha", `{"read": [], "push": [], "pull": []}`, 400, "bad_request", "pull"},
 		"null access":        {"k_gha", `null`, 422, "invalid_spec", "registry.access is required"},
+		// Within the ceiling and 248 bytes, but lux-gha/acme/<it> is 261.
+		"full name too long": {"k_gha", `{"read": ["widgets/` + strings.Repeat("a", 240) + `"], "push": []}`, 422, "invalid_spec", "longer than ECR's"},
 	} {
-		code, out := postJSON(t, s, keys[c.key], "/v1/runs", registryRun(c.access))
+		path := "/v1/runs"
+		if c.key == "k_op" {
+			path += "?tenant=t1"
+		}
+		code, out := postJSON(t, s, keys[c.key], path, registryRun(c.access))
 		gotCode, msg := errCode(out)
 		if code != c.status || gotCode != c.code || !strings.Contains(msg, c.names) {
 			t.Errorf("%s: %d %s %q", name, code, gotCode, msg)
@@ -141,13 +157,20 @@ func TestRegistryAccessRefused(t *testing.T) {
 	if n := queryOne[int](t, s, `SELECT count(*) FROM runs`); n != 0 {
 		t.Fatalf("%d Runs created by refused submits", n)
 	}
+	// details lists each entry outside the ceiling, one per problem.
+	code, out := postJSON(t, s, keys["k_gha"], "/v1/runs", registryRun(`{"read": ["widgets/app", "secret/app", "other/*"], "push": []}`))
+	details, _ := out["error"].(map[string]any)["details"].([]any)
+	wantDetails := []any{`registry.access.read "other/*": outside the integration's read ceiling`, `registry.access.read "secret/app": outside the integration's read ceiling`}
+	if code != 403 || !reflect.DeepEqual(details, wantDetails) {
+		t.Fatalf("details: %d %#v", code, out)
+	}
 	// Over the policy limit: refused whole, typed.
 	var read []string
 	for i := range 12 {
 		read = append(read, "widgets/"+strings.Repeat(string(rune('a'+i)), 120))
 	}
 	b, _ := json.Marshal(map[string]any{"read": read, "push": []string{}})
-	code, out := postJSON(t, s, keys["k_gha"], "/v1/runs", registryRun(string(b)))
+	code, out = postJSON(t, s, keys["k_gha"], "/v1/runs", registryRun(string(b)))
 	if gotCode, msg := errCode(out); code != 422 || gotCode != "registry_policy_too_large" {
 		t.Fatalf("too large: %d %s %q", code, gotCode, msg)
 	}
