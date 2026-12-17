@@ -899,6 +899,10 @@ func validInstanceType(s string) bool {
 // <owner> of <host>/<owner>/... and of its auth.json key.
 var registryOwnerRe = regexp.MustCompile(`^[a-z0-9._-]+$`)
 
+// registryIntegrationNameRe is registryOwnerRe without '.': TOML reads
+// [registry.integrations.a.b] as a nested table, not the name "a.b".
+var registryIntegrationNameRe = regexp.MustCompile(`^[a-z0-9_-]+$`)
+
 // registryProviders are the [registry] provider values luxd can mint with.
 var registryProviders = []string{"ecr"}
 
@@ -990,8 +994,8 @@ func (c config) registryIntegrationProblems() []string {
 	for _, name := range slices.Sorted(maps.Keys(r.Integrations)) {
 		in := r.Integrations[name]
 		k := "registry.integrations." + name
-		if !registryOwnerRe.MatchString(name) {
-			problems = append(problems, fmt.Sprintf("%s: the name: want lowercase letters, digits, '.', '_' or '-'", k))
+		if !registryIntegrationNameRe.MatchString(name) {
+			problems = append(problems, fmt.Sprintf("%s: the name: want lowercase letters, digits, '_' or '-'", k))
 		}
 		if in.Read == nil {
 			problems = append(problems, k+".read is required (it may be [])")

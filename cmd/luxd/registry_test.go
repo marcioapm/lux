@@ -326,6 +326,10 @@ func TestRegistryIntegrationsInvalid(t *testing.T) {
 		"role other account": {sub(`container_role_arn = "arn:aws:iam::123456789012:role/lux-registry-container"`+"\n[registry.integrations.dude]", `container_role_arn = "arn:aws:iam::999999999999:role/r"`+"\n[registry.integrations.dude]"), "", "its account is not registry.host's"},
 		"role partition":     {sub(`container_role_arn = "arn:aws:iam::123456789012:role/lux-registry-container"`+"\n[registry.integrations.dude]", `container_role_arn = "arn:aws-cn:iam::123456789012:role/r"`+"\n[registry.integrations.dude]"), "", "registry.integrations.lux-gha.container_role_arn"},
 		"name":               {sub(`[registry.integrations.dude]`, `[registry.integrations.Dude]`), "", "registry.integrations.Dude: the name"},
+		// In the file a dot nests a table; in the environment it is a name.
+		"name with a dot": {goodRegistry, `LUX_REGISTRY_INTEGRATIONS={"a.b":{"service_account_id":"sa_x","repo_prefix":"x","read":[],"push":[],"container_role_arn":"arn:aws:iam::123456789012:role/r"}}`,
+			"registry.integrations.a.b: the name: want lowercase letters, digits, '_' or '-'"},
+		"dotted table": {sub(`[registry.integrations.dude]`, `[registry.integrations.du.de]`), "", "registry.integrations.du"},
 		"china partition": {strings.NewReplacer(`eu-west-1.amazonaws.com"`, `cn-north-1.amazonaws.com.cn"`, `region = "eu-west-1"`, `region = "cn-north-1"`,
 			`arn:aws:iam::123456789012:role/lux-registry-pull`, `arn:aws-cn:iam::123456789012:role/lux-registry-pull`).Replace(good), "",
 			`registry.integrations.dude: registry.host "123456789012.dkr.ecr.cn-north-1.amazonaws.com.cn": integrations support the aws partition only`},
