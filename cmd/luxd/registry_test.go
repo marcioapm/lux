@@ -336,10 +336,12 @@ func TestRegistryIntegrationsInvalid(t *testing.T) {
 		"unknown key": {sub(`repo_prefix = "dude"`, "repo_prefix = \"dude\"\nowner = \"x\""), "", "registry.integrations.dude.owner"},
 		"name too long for ECR": {sub(`repo_prefix = "lux-gha/acme"`, `repo_prefix = "`+strings.Repeat("d", 248)+`"`), "",
 			"longer than ECR's 256-character repository name"},
-		"no registry": {strings.TrimPrefix(goodIntegrations, "\n"), "", "registry.provider (LUX_REGISTRY_PROVIDER) is required"},
-		"empty env":   {goodRegistry, "LUX_REGISTRY_INTEGRATIONS={}", "registry.integrations (LUX_REGISTRY_INTEGRATIONS): empty"},
-		"env json":    {goodRegistry, "LUX_REGISTRY_INTEGRATIONS=[]", "LUX_REGISTRY_INTEGRATIONS"},
-		"env unknown": {goodRegistry, `LUX_REGISTRY_INTEGRATIONS={"x":{"sa":"sa_x"}}`, "LUX_REGISTRY_INTEGRATIONS"},
+		"no registry":     {strings.TrimPrefix(goodIntegrations, "\n"), "", "registry.provider (LUX_REGISTRY_PROVIDER) is required"},
+		"empty env":       {goodRegistry, "LUX_REGISTRY_INTEGRATIONS={}", "registry.integrations (LUX_REGISTRY_INTEGRATIONS): empty"},
+		"env json":        {goodRegistry, "LUX_REGISTRY_INTEGRATIONS=[]", "LUX_REGISTRY_INTEGRATIONS"},
+		"env null":        {goodRegistry, "LUX_REGISTRY_INTEGRATIONS=null", `LUX_REGISTRY_INTEGRATIONS: "null": expected a JSON object, not null`},
+		"env two objects": {goodRegistry, "LUX_REGISTRY_INTEGRATIONS={} {}", `LUX_REGISTRY_INTEGRATIONS: "{} {}": expected one JSON object`},
+		"env unknown":     {goodRegistry, `LUX_REGISTRY_INTEGRATIONS={"x":{"sa":"sa_x"}}`, "LUX_REGISTRY_INTEGRATIONS"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			registryEnvClear(t)
