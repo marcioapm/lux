@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/marcioapm/lux/internal/spec"
@@ -94,4 +95,21 @@ func (s *Server) checkRegistryAccess(p Principal, sp spec.RunSpec) (*spec.Regist
 		return nil, in, err
 	}
 	return &a, in, nil
+}
+
+// checkRegistryReplay: an Idempotency-Key replay must ask for the grant
+// the first submit recorded, or none if it recorded none.
+func checkRegistryReplay(existing *Run, access *spec.RegistryAccess) error {
+	var had *spec.RegistryAccess
+	if existing.Registry != nil {
+		had = &spec.RegistryAccess{Read: existing.Registry.Read, Push: existing.Registry.Push}
+	}
+	same := (had == nil) == (access == nil)
+	if same && had != nil {
+		same = slices.Equal(had.Read, access.Read) && slices.Equal(had.Push, access.Push)
+	}
+	if !same {
+		return errf(http.StatusConflict, "idempotency_conflict", "Idempotency-Key was used for Run %s, submitted with other registry.access", existing.ID)
+	}
+	return nil
 }
