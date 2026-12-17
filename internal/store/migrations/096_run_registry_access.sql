@@ -7,6 +7,7 @@
 ALTER TABLE runs
   ADD COLUMN registry_access jsonb,
   ADD COLUMN registry_access_revision int NOT NULL DEFAULT 0,
+  -- Always tenant_id (checked below); kept to record the submitter's tenant explicitly.
   ADD COLUMN registry_tenant_id text,
   ADD COLUMN registry_service_account_id text;
 

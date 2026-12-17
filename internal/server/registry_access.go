@@ -10,9 +10,10 @@ import (
 	"github.com/marcioapm/lux/internal/spec"
 )
 
-// IntegrationProblems is what makes integration in unusable with the
-// registry host, each naming key (registry.integrations.<name>). Its
-// lists are checked raw, as a RunSpec's are, and must be canonical-able.
+// Problems is what makes integration in unusable with the registry host,
+// each naming key (registry.integrations.<name>). Its ceiling comes
+// canonical when every entry is valid and as written when not, so entry
+// problems index what the operator wrote; later checks quote the entry.
 func (in RegistryIntegration) Problems(key, host string) []string {
 	var problems []string
 	if in.ServiceAccountID == "" || strings.TrimSpace(in.ServiceAccountID) != in.ServiceAccountID || !strings.HasPrefix(in.ServiceAccountID, "sa_") {
@@ -66,38 +67,37 @@ func errRegistryAccessDenied(f string, a ...any) *HTTPError {
 
 // checkRegistryAccess admits a normalized spec's registry.access for p:
 // only a service account with a configured ceiling, and only wholly
-// within it. Returns the canonical access (nil without one) and the
-// integration it is under. Nothing is narrowed: any entry outside fails
-// the whole request.
-func (s *Server) checkRegistryAccess(p Principal, sp spec.RunSpec) (*spec.RegistryAccess, RegistryIntegration, error) {
+// within it. Returns the canonical access, nil without one. Nothing is
+// narrowed: any entry outside fails the whole request.
+func (s *Server) checkRegistryAccess(p Principal, sp spec.RunSpec) (*spec.RegistryAccess, error) {
 	if sp.Registry == nil || sp.Registry.Access == nil {
-		return nil, RegistryIntegration{}, nil
+		return nil, nil
 	}
 	cfg := s.cfg.Registry
 	if len(cfg.Integrations) == 0 {
-		return nil, RegistryIntegration{}, errRegistryAccessDenied("registry.access: this luxd has no registry integrations configured")
+		return nil, errRegistryAccessDenied("registry.access: this luxd has no registry integrations configured")
 	}
 	in, ok := cfg.registryIntegration(p)
 	if !ok {
-		return nil, RegistryIntegration{}, errRegistryAccessDenied("registry.access: only a service account with a registry integration may set it, and this caller has none")
+		return nil, errRegistryAccessDenied("registry.access: only a service account with a registry integration may set it, and this caller has none")
 	}
 	a := *sp.Registry.Access
 	if problems := a.OutsideCeiling("registry.access", in.Ceiling); len(problems) > 0 {
 		he := errRegistryAccessDenied("registry.access: outside integration %s's ceiling: %s", in.Name, strings.Join(problems, "; "))
 		he.Details = problems
-		return nil, in, he
+		return nil, he
 	}
 	if problems := a.RegistryNameProblems("registry.access", in.RepoPrefix); len(problems) > 0 {
-		return nil, in, invalidSpec(&spec.ValidationError{Problems: problems})
+		return nil, invalidSpec(&spec.ValidationError{Problems: problems})
 	}
 	if _, err := CompileRegistryPolicy(RegistryPolicyTarget{Region: cfg.Region, RepoPrefix: in.RepoPrefix, ContainerRoleARN: in.ContainerRoleARN}, a); err != nil {
 		var tooLarge *RegistryPolicyTooLargeError
 		if errors.As(err, &tooLarge) {
-			return nil, in, errRegistryPolicyTooLarge(tooLarge)
+			return nil, errRegistryPolicyTooLarge(tooLarge)
 		}
-		return nil, in, err
+		return nil, err
 	}
-	return &a, in, nil
+	return &a, nil
 }
 
 // checkRegistryReplay: an Idempotency-Key replay must ask for the grant

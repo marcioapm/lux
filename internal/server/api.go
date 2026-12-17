@@ -742,7 +742,7 @@ func (s *Server) submitRun(ctx context.Context, in *submitRunInput) (*submitRunO
 	}
 	// The grant is the Run's, not its spec's: kept out of the spec the
 	// runner gets, recorded with the principal it was checked against.
-	registry, _, err := s.checkRegistryAccess(p, sp)
+	registry, err := s.checkRegistryAccess(p, sp)
 	if err != nil {
 		return nil, err
 	}
