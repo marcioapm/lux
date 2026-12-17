@@ -709,8 +709,9 @@ registry:
 
 - **Who may set it.** Only a service account's key whose account the
   operator gave a ceiling ([operations](operations.md#registry-access-ceilings)).
-  The match is on the key's authenticated tenant and service account,
-  never on anything in the request. A person's key, an operator's, or
+  The match is on the key's authenticated service account, never on
+  anything in the request; the operator configures no tenant, since an
+  account belongs to one tenant and so implies it. A person's key, an operator's, or
   another account's is refused with 403 `registry_access_denied`, as is
   any Run when the operator configured no integration. Omitted, nothing
   changes: the Run is a legacy Run with no grant.
@@ -745,13 +746,22 @@ registry:
   `registry_policy_too_large`: ask for fewer or broader paths. The full
   name `<repo_prefix>/<path>` must also fit ECR's 256 characters (422
   `invalid_spec`).
-- **Reading it back.** `GET /v1/runs/{id}` shows the recorded grant as
-  `registryAccess`: the canonical `read` and `push`, the submitting
+- **Reading it back.** `GET /v1/runs/{id}`, and each Run in `GET /v1/runs`,
+  shows the recorded grant as `registryAccess`: the canonical `read` and `push`, the submitting
   `serviceAccountId` (fixed for the Run's life), and a `revision`, 0 at
   submit. It is not part of the stored `spec`. No credential is ever
   shown or stored.
 - A replay with the same `Idempotency-Key` must carry the same canonical
-  grant (409 `idempotency_conflict` otherwise).
+  grant (409 `idempotency_conflict` otherwise). It is checked against the
+  ceiling as it is now, before the earlier Run is looked up: after the
+  operator narrows the ceiling below the grant, or removes the
+  integration, the replay gets 403 `registry_access_denied`, not the Run
+  the first submit made.
+- Errors found after canonicalisation (a `push` entry outside `read`, an
+  entry outside the ceiling, a full name too long) quote the entry, with
+  no list index: the canonical list's order is not the one sent. Invalid
+  entries are reported before it, with the index as sent
+  (`registry.access.read[0]`).
 
 ### A shared build cache
 
