@@ -931,6 +931,10 @@ ownership boundary and fallback behavior.
 A placement's `oom` attribution uses cumulative Run-limit pressure over
 that placement and an exited workload's SIGKILL/137, not a nested limit's
 own count; see the attribution caveats in [out of memory](podman.md#out-of-memory).
+A process the OOM killer takes at the Run's limit while the container runs
+on (the agent, say, while the shim survives) is a `memory.oom_kill` event
+(`count`, `limitBytes`) within about two seconds; the Run is not stopped
+([out of memory](podman.md#out-of-memory)).
 
 ## Images with the prompt
 

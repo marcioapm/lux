@@ -435,6 +435,29 @@ workload carried on and exited 0, so it is not used when the shim has
 reported the count. It still decides when there is no count: the shim was
 killed before it wrote its exit file, or predates the count.
 
+The OOM killer can also kill one process, the agent say, and leave the
+container running: the shim is PID 1 and survives it. The shim watches
+for that while the Run runs. Once a second it reads `oom_kill` from the
+same `memory.events.local` files (the root's, plus `workload/main`'s when
+delegated; a nested container's own limit is not counted) and, each time
+the sum has grown, writes a `memory.oom_kill` event, which the runner
+reports as a Run event with the placement's epoch, within about two
+seconds of the kill:
+
+| Field | |
+| --- | --- |
+| `count` | kills at the Run's limit in this placement so far (cumulative; what the counters held when the shim started is not counted) |
+| `limitBytes` | the Run's memory limit (its `memory.max`), when known |
+
+It is one event per poll that saw an increase, so two kills within a
+second are one event with `count` up by two. It is not a stop: the Run
+goes on, and so does its workload if it survives. It does not change the
+exit attribution above: a placement that later exits by SIGKILL/137 has
+the `oom` count too, and is `oom` on that, and stops, drains and spot
+reclaims keep their reasons. If the shim cannot read a counter, it says
+so once (`lux.warning`) and reports no kills for the placement. A runner
+restart re-reads the output file and does not report a count again.
+
 ## Exec, attach, ports
 
 These go through the shim, not `podman exec`, so they run as the
