@@ -144,6 +144,10 @@ func (s *Shim) run() int {
 	s.out = out
 	// Before the reaper: delegating waits for a probe process of its own.
 	s.delegateAt(cgroupRoot, probeCloneInto)
+	// After delegation, which decides the cgroups the Run's limit is in.
+	oomDone := make(chan struct{})
+	defer close(oomDone)
+	go s.watchOOMKills(cgroupRoot, oomWatchEvery, oomDone)
 
 	// PID 1 must reap: orphans reparent to us.
 	go s.reap(nil)

@@ -288,22 +288,30 @@ func (s *Shim) placementMemoryOOM(root string) *int64 {
 
 // memoryOOM reads the cumulative local oom count, or nil if unavailable.
 func memoryOOM(path string) *int64 {
-	f, err := os.Open(path)
+	n, err := memoryEvent(path, "oom")
 	if err != nil {
 		return nil
+	}
+	return &n
+}
+
+// memoryEvent reads one counter of a memory.events(.local) file.
+func memoryEvent(path, key string) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		k, v, ok := strings.Cut(sc.Text(), " ")
-		if !ok || k != "oom" {
+		if !ok || k != key {
 			continue
 		}
-		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		if err != nil {
-			return nil
-		}
-		return &n
+		return strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 	}
-	return nil
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	return 0, fmt.Errorf("%s: no %s", path, key)
 }
