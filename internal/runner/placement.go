@@ -124,6 +124,9 @@ type placement struct {
 	// memoryLimit: the container's memory limit, once this placement
 	// started it (0 when re-adopted).
 	memoryLimit int64
+	// oomKills: the highest memory.oom_kill count seen in the output file
+	// (onOOMKill); starts at what state.json says luxd already has.
+	oomKills int64
 	// published: the artifact ids of lux.artifact records seen, toward
 	// maxPublished. Only the one goroutine handling them uses it.
 	published map[string]bool
@@ -1572,6 +1575,8 @@ func (p *placement) tailEvents(ctx context.Context, exited <-chan struct{}) {
 			if json.Unmarshal(ev.Data, &a) == nil {
 				pub <- a
 			}
+		case proto.EvMemoryOOMKill:
+			p.onOOMKill(ctx, ev.Data)
 		}
 		if ae != nil {
 			c, cancel := context.WithTimeout(ctx, time.Minute)
@@ -1580,6 +1585,49 @@ func (p *placement) tailEvents(ctx context.Context, exited <-chan struct{}) {
 		}
 		return nil
 	})
+}
+
+// onOOMKill reports the shim's memory.oom_kill record as the placement's
+// Run event, once per count: a runner restart re-reads the output file
+// from its start, and state.json keeps the count luxd has acked.
+func (p *placement) onOOMKill(ctx context.Context, data json.RawMessage) {
+	var d struct {
+		Count      int64  `json:"count"`
+		LimitBytes *int64 `json:"limitBytes"`
+	}
+	if json.Unmarshal(data, &d) != nil || d.Count <= 0 {
+		return
+	}
+	p.mu.Lock()
+	seen := p.oomKills
+	if p.state != nil {
+		seen = max(seen, p.state.OOMKillsReported)
+	}
+	if d.Count <= seen {
+		p.mu.Unlock()
+		return
+	}
+	p.oomKills = d.Count
+	limit := p.memoryLimit
+	p.mu.Unlock()
+	ev := map[string]any{"count": d.Count}
+	if d.LimitBytes != nil {
+		limit = *d.LimitBytes
+	}
+	if limit > 0 {
+		ev["limitBytes"] = limit
+	}
+	c, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if p.report(c, proto.MsgRunEvent, proto.RunEvent{Type: proto.EvMemoryOOMKill, Data: ev}) != nil {
+		return
+	}
+	p.mu.Lock()
+	if p.state != nil && d.Count > p.state.OOMKillsReported {
+		p.state.OOMKillsReported = d.Count
+		_ = p.saveStateLocked()
+	}
+	p.mu.Unlock()
 }
 
 func (p *placement) outputPath(ctx context.Context, epoch int) (string, error) {
