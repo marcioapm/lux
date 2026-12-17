@@ -255,7 +255,7 @@ func TestRegistryNoPartialAcceptance(t *testing.T) {
 		t.Fatal("request narrowed")
 	}
 	req = RegistryAccess{Read: []string{"team/*"}, Push: []string{"team/app", "team/lib"}}
-	if p := req.OutsideCeiling("registry.access", ceiling); len(p) != 1 || !strings.Contains(p[0], "push[1]") {
+	if p := req.OutsideCeiling("registry.access", ceiling); len(p) != 1 || p[0] != `registry.access.push "team/lib": outside the integration's push ceiling` {
 		t.Fatalf("problems %v", p)
 	}
 }
@@ -280,10 +280,13 @@ func TestRegistrySpecNormalize(t *testing.T) {
 		want string
 	}{
 		"no access":        {&Registry{}, "registry.access is required"},
-		"push not in read": {&Registry{Access: &RegistryAccess{Read: []string{"a"}, Push: []string{"a/b"}}}, `registry.access.push[0] "a/b": not within registry.access.read`},
+		"push not in read": {&Registry{Access: &RegistryAccess{Read: []string{"a"}, Push: []string{"a/b"}}}, `registry.access.push "a/b": not within registry.access.read`},
 		"push star vs exact": {&Registry{Access: &RegistryAccess{Read: []string{"a"}, Push: []string{"a/*"}}},
 			"not within registry.access.read"},
 		"bad push": {&Registry{Access: &RegistryAccess{Push: []string{"a:b"}}}, `registry.access.push[0] "a:b"`},
+		// Sent at push[0], canonical push[1]: the message quotes the entry, no index.
+		"out of order": {&Registry{Access: &RegistryAccess{Read: []string{"a/*"}, Push: []string{"b/x", "a/y"}}},
+			`registry.access.push "b/x": not within registry.access.read`},
 	} {
 		sp := base(c.r)
 		if err := sp.Normalize(BuiltinDefaults); err == nil || !strings.Contains(err.Error(), c.want) {

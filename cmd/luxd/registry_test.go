@@ -318,7 +318,7 @@ func TestRegistryIntegrationsInvalid(t *testing.T) {
 		"prefix upper":       {sub(`repo_prefix = "dude"`, `repo_prefix = "Dude"`), "", `registry.integrations.dude.repo_prefix "Dude"`},
 		"bad read":           {sub(`"base/*"`, `"Base/*"`), "", `registry.integrations.lux-gha.read[0] "Base/*"`},
 		"bad push":           {sub(`push = ["widgets/*"]`, `push = ["widgets/**"]`), "", `registry.integrations.lux-gha.push[0] "widgets/**"`},
-		"push outside read":  {sub(`push = ["widgets/*"]`, `push = ["other/*"]`), "", `registry.integrations.lux-gha.push[0] "other/*": not within`},
+		"push outside read":  {sub(`push = ["widgets/*"]`, `push = ["other/*"]`), "", `registry.integrations.lux-gha.push "other/*": not within`},
 		"read missing":       {sub("read = []\n", ""), "", "registry.integrations.dude.read is required"},
 		"push missing":       {sub("push = []\n", ""), "", "registry.integrations.dude.push is required"},
 		"too many":           {sub(`read = []`, `read = [`+strings.Repeat(`"a",`, 33)+`]`), "", "registry.integrations.dude.read: 33 entries, at most 32"},

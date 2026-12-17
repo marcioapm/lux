@@ -115,22 +115,27 @@ func TestRegistryAccessRefused(t *testing.T) {
 		"other account":           {"k_other", ok, 403, "registry_access_denied", "has none"},
 		"same name, other tenant": {"k_t2", ok, 403, "registry_access_denied", "has none"},
 		"person's key":            {"k_ada", ok, 403, "registry_access_denied", "has none"},
-		"outside read":            {"k_gha", `{"read": ["widgets/app", "secret/app"], "push": []}`, 403, "registry_access_denied", `"secret/app": outside the integration's read ceiling`},
-		"x/* is not xy/":          {"k_gha", `{"read": ["widgetsx/app"], "push": []}`, 403, "registry_access_denied", "widgetsx/app"},
-		"wider than ceiling":      {"k_gha", `{"read": ["widgets/*", "base"], "push": []}`, 403, "registry_access_denied", `"base"`},
-		"outside push":            {"k_gha", `{"read": ["widgets/*"], "push": ["widgets/app"]}`, 403, "registry_access_denied", `push[0] "widgets/app": outside the integration's push ceiling`},
-		"push * vs exact":         {"k_gha", `{"read": ["widgets/*"], "push": ["widgets/cache/*", "widgets/cache"]}`, 403, "registry_access_denied", `"widgets/cache"`},
-		"push not in read":        {"k_gha", `{"read": ["base/*"], "push": ["widgets/cache/b"]}`, 422, "invalid_spec", "not within registry.access.read"},
-		"malformed":               {"k_gha", `{"read": ["Widgets/app"], "push": []}`, 422, "invalid_spec", `registry.access.read[0] "Widgets/app"`},
-		"host":                    {"k_gha", `{"read": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com/widgets/app"], "push": []}`, 422, "invalid_spec", "registry.access.read[0]"},
-		"tag":                     {"k_gha", `{"read": ["widgets/app:latest"], "push": []}`, 422, "invalid_spec", "registry.access.read[0]"},
-		"unknown field":           {"k_gha", `{"read": [], "push": [], "pull": []}`, 400, "bad_request", "pull"},
-		"null access":             {"k_gha", `null`, 422, "invalid_spec", "registry.access is required"},
+		// Sent at read[1], canonical read[0]: quoted by entry, not index.
+		"outside read":       {"k_gha", `{"read": ["widgets/app", "secret/app"], "push": []}`, 403, "registry_access_denied", `registry.access.read "secret/app": outside the integration's read ceiling`},
+		"x/* is not xy/":     {"k_gha", `{"read": ["widgetsx/app"], "push": []}`, 403, "registry_access_denied", "widgetsx/app"},
+		"wider than ceiling": {"k_gha", `{"read": ["widgets/*", "base"], "push": []}`, 403, "registry_access_denied", `"base"`},
+		"outside push":       {"k_gha", `{"read": ["widgets/*"], "push": ["widgets/app"]}`, 403, "registry_access_denied", `registry.access.push "widgets/app": outside the integration's push ceiling`},
+		"push * vs exact":    {"k_gha", `{"read": ["widgets/*"], "push": ["widgets/cache/*", "widgets/cache"]}`, 403, "registry_access_denied", `"widgets/cache"`},
+		"push not in read":   {"k_gha", `{"read": ["base/*"], "push": ["widgets/cache/b"]}`, 422, "invalid_spec", "not within registry.access.read"},
+		"malformed":          {"k_gha", `{"read": ["Widgets/app"], "push": []}`, 422, "invalid_spec", `registry.access.read[0] "Widgets/app"`},
+		"host":               {"k_gha", `{"read": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com/widgets/app"], "push": []}`, 422, "invalid_spec", "registry.access.read[0]"},
+		"tag":                {"k_gha", `{"read": ["widgets/app:latest"], "push": []}`, 422, "invalid_spec", "registry.access.read[0]"},
+		"unknown field":      {"k_gha", `{"read": [], "push": [], "pull": []}`, 400, "bad_request", "pull"},
+		"null access":        {"k_gha", `null`, 422, "invalid_spec", "registry.access is required"},
 	} {
 		code, out := postJSON(t, s, keys[c.key], "/v1/runs", registryRun(c.access))
 		gotCode, msg := errCode(out)
 		if code != c.status || gotCode != c.code || !strings.Contains(msg, c.names) {
 			t.Errorf("%s: %d %s %q", name, code, gotCode, msg)
+		}
+		// Checks after canonicalisation name no index: it would not be the sent one.
+		if c.code == "registry_access_denied" && strings.Contains(msg, "[") {
+			t.Errorf("%s: %q quotes a list index", name, msg)
 		}
 	}
 	if n := queryOne[int](t, s, `SELECT count(*) FROM runs`); n != 0 {

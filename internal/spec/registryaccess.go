@@ -145,12 +145,14 @@ func (a RegistryAccess) Canonical(at string) (RegistryAccess, []string) {
 func (a RegistryAccess) Empty() bool { return len(a.Read) == 0 && len(a.Push) == 0 }
 
 // PushOutsideRead lists the push entries (of a valid access) its own read
-// does not cover: pushing an image reads it too.
+// does not cover: pushing an image reads it too. This and the checks
+// below run on canonical lists, whose indexes are not the ones sent, so
+// their messages quote the entry only.
 func (a RegistryAccess) PushOutsideRead(at string) []string {
 	var problems []string
-	for i, e := range a.Push {
+	for _, e := range a.Push {
 		if !registryEntryWithinAny(e, a.Read) {
-			problems = append(problems, fmt.Sprintf("%s.push[%d] %q: not within %s.read; pushing needs read too", at, i, e, at))
+			problems = append(problems, fmt.Sprintf("%s.push %q: not within %s.read; pushing needs read too", at, e, at))
 		}
 	}
 	return problems
@@ -160,14 +162,14 @@ func (a RegistryAccess) PushOutsideRead(at string) []string {
 // not grant, per action. A caller refuses the whole request on any.
 func (a RegistryAccess) OutsideCeiling(at string, ceiling RegistryAccess) []string {
 	var problems []string
-	for i, e := range a.Read {
+	for _, e := range a.Read {
 		if !registryEntryWithinAny(e, ceiling.Read) {
-			problems = append(problems, fmt.Sprintf("%s.read[%d] %q: outside the integration's read ceiling", at, i, e))
+			problems = append(problems, fmt.Sprintf("%s.read %q: outside the integration's read ceiling", at, e))
 		}
 	}
-	for i, e := range a.Push {
+	for _, e := range a.Push {
 		if !registryEntryWithinAny(e, ceiling.Push) {
-			problems = append(problems, fmt.Sprintf("%s.push[%d] %q: outside the integration's push ceiling", at, i, e))
+			problems = append(problems, fmt.Sprintf("%s.push %q: outside the integration's push ceiling", at, e))
 		}
 	}
 	return problems
@@ -179,14 +181,14 @@ func (a RegistryAccess) OutsideCeiling(at string, ceiling RegistryAccess) []stri
 func (a RegistryAccess) RegistryNameProblems(at, prefix string) []string {
 	var problems []string
 	check := func(list string, entries []string) {
-		for i, e := range entries {
+		for _, e := range entries {
 			stem, wild := registryStem(e)
 			n := len(prefix) + 1 + len(stem)
 			if wild {
 				n += 2
 			}
 			if n > MaxRegistryRepoName {
-				problems = append(problems, fmt.Sprintf("%s.%s[%d] %q: %s/%s is longer than ECR's %d-character repository name", at, list, i, e, prefix, stem, MaxRegistryRepoName))
+				problems = append(problems, fmt.Sprintf("%s.%s %q: %s/%s is longer than ECR's %d-character repository name", at, list, e, prefix, stem, MaxRegistryRepoName))
 			}
 		}
 	}
