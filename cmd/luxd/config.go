@@ -955,20 +955,19 @@ func (c config) registryProblems() []string {
 			}
 		}
 	}
+	// Ceilings alone need no pull role; one set anyway is still checked.
+	needRole := !ceilingsOnly || r.ECR.PullRoleARN != ""
+	ecr := server.ECRConfig{Region: r.ECR.Region, PullRoleARN: r.ECR.PullRoleARN}
 	switch {
-	case r.Provider == "ecr" && !ecrSet && ceilingsOnly:
-		problems = append(problems, "registry.ecr is required for provider ecr: [registry.ecr] region (LUX_REGISTRY_ECR_REGION)")
-	case r.Provider == "ecr" && !ecrSet:
+	case r.Provider == "ecr" && !ecrSet && needRole:
 		problems = append(problems, "registry.ecr is required for provider ecr: [registry.ecr] region and pull_role_arn (LUX_REGISTRY_ECR_REGION, LUX_REGISTRY_ECR_PULL_ROLE_ARN)")
-	case r.Provider == "ecr" && ceilingsOnly && r.ECR.PullRoleARN == "":
-		if r.Host != "" {
-			problems = append(problems, server.ECRConfig{Region: r.ECR.Region}.HostProblems(r.Host)...)
-		}
-	case r.Provider == "ecr":
-		if r.Host != "" {
-			problems = append(problems, server.ECRConfig{Region: r.ECR.Region, PullRoleARN: r.ECR.PullRoleARN}.Problems(r.Host, ownerList)...)
-		}
-	case ecrSet:
+	case r.Provider == "ecr" && !ecrSet:
+		problems = append(problems, "registry.ecr is required for provider ecr: [registry.ecr] region (LUX_REGISTRY_ECR_REGION)")
+	case r.Provider == "ecr" && r.Host != "" && needRole:
+		problems = append(problems, ecr.Problems(r.Host, ownerList)...)
+	case r.Provider == "ecr" && r.Host != "":
+		problems = append(problems, ecr.HostProblems(r.Host)...)
+	case r.Provider != "ecr" && ecrSet:
 		problems = append(problems, fmt.Sprintf("registry.ecr (LUX_REGISTRY_ECR_*) is set, but registry.provider is %q: [registry.ecr] is only for provider ecr", r.Provider))
 	}
 	return append(problems, c.registryIntegrationProblems()...)
@@ -989,6 +988,11 @@ func (c config) registryIntegrationProblems() []string {
 	}
 	if r.Provider != "ecr" {
 		problems = append(problems, key+": needs registry.provider ecr")
+	}
+	// Compiled policies name arn:aws:... resources; China and GovCloud
+	// hosts would get them wrong.
+	if p := server.ECRPartition(r.Host); p != "" && p != "aws" {
+		problems = append(problems, fmt.Sprintf("%s: registry.host %q is in the %s partition: integrations support the aws partition only", key, r.Host, p))
 	}
 	byAccount := map[string]string{}
 	for _, name := range slices.Sorted(maps.Keys(r.Integrations)) {

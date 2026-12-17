@@ -75,6 +75,21 @@ func (c ECRConfig) HostProblems(host string) []string {
 	return problems
 }
 
+// ECRPartition is the AWS partition of a private ECR registry host (aws,
+// aws-cn or aws-us-gov); "" when host is not one.
+func ECRPartition(host string) string {
+	m := ecrHostRe.FindStringSubmatch(host)
+	switch {
+	case m == nil:
+		return ""
+	case m[2] != "":
+		return "aws-cn"
+	case strings.HasPrefix(m[1], "us-gov-"):
+		return "aws-us-gov"
+	}
+	return "aws"
+}
+
 // ECRSource mints ECR pull tokens: STS AssumeRole of the pull role with
 // luxd's own credentials and the session tag lux-owner=<owner>, then ECR
 // GetAuthorizationToken with the assumed ones. The pull role's policy

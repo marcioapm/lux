@@ -459,9 +459,10 @@ be `<account>.dkr.ecr.<region>.amazonaws.com` (`.com.cn` in China).
 | `LUX_REGISTRY_ECR_PULL_ROLE_ARN` | — | `[registry.ecr] pull_role_arn`: the pull role luxd assumes (`arn:<partition>:iam::<account>:role/<name>`). |
 
 Refused at startup, besides the general checks: a host that is not a
-private ECR registry, a missing or mismatched region, a pull role ARN
-that is not an IAM role (or none, whenever there are grants), and an
-owner over 50 characters (it is part of the STS session name). The flat `[registry] region` and `pull_role_arn` keys and
+private ECR registry, a missing or mismatched region, a missing pull role
+ARN when there are grants, a pull role ARN that is not an IAM role, and
+an owner over 50 characters (it is part of the STS session name). The
+flat `[registry] region` and `pull_role_arn` keys and
 `LUX_REGISTRY_REGION` / `LUX_REGISTRY_PULL_ROLE_ARN` are refused with a
 message naming their place under `[registry.ecr]`.
 
@@ -587,8 +588,9 @@ Integrations alone need only `[registry] provider = "ecr"`, `host` and
 needed only for [pull credentials](#registry-pull-credentials): without
 grants, luxd mints nothing and pulls Runs' images exactly as with no
 `[registry]` at all. With grants, the pull side is unchanged by
-integrations. Integrations support the `aws` partition only: a
-`.amazonaws.com.cn` host is refused.
+integrations. A `pull_role_arn` set without grants is still validated,
+but unused. Integrations support the `aws` partition only: a China
+(`.amazonaws.com.cn`) or GovCloud (`us-gov-*`) host is refused.
 
 Refused at startup, naming the key: integrations without `[registry]`
 provider `ecr`, an empty table, a name outside `[a-z0-9_-]` (no `.`: in

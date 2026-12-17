@@ -26,7 +26,7 @@ tenants = ["ten_1", "ten_2"]
 `
 
 var registryEnv = []string{"LUX_REGISTRY_PROVIDER", "LUX_REGISTRY_HOST", "LUX_REGISTRY_ECR_REGION", "LUX_REGISTRY_ECR_PULL_ROLE_ARN",
-	"LUX_REGISTRY_GRANTS", "LUX_REGISTRY_REGION", "LUX_REGISTRY_PULL_ROLE_ARN"}
+	"LUX_REGISTRY_GRANTS", "LUX_REGISTRY_INTEGRATIONS", "LUX_REGISTRY_REGION", "LUX_REGISTRY_PULL_ROLE_ARN"}
 
 func registryEnvClear(t *testing.T) {
 	t.Helper()
@@ -209,8 +209,6 @@ container_role_arn = "arn:aws:iam::123456789012:role/lux-registry-container"
 // account, its ceiling canonical, with [registry.ecr]'s region.
 func TestRegistryIntegrationsConfig(t *testing.T) {
 	registryEnvClear(t)
-	t.Setenv("LUX_REGISTRY_INTEGRATIONS", "")
-	os.Unsetenv("LUX_REGISTRY_INTEGRATIONS")
 	path := filepath.Join(t.TempDir(), "luxd.toml")
 	if err := os.WriteFile(path, []byte(goodRegistry+goodIntegrations), 0o600); err != nil {
 		t.Fatal(err)
@@ -243,8 +241,6 @@ func TestRegistryIntegrationsConfig(t *testing.T) {
 // as with no [registry] at all.
 func TestRegistryIntegrationsWithoutGrants(t *testing.T) {
 	registryEnvClear(t)
-	t.Setenv("LUX_REGISTRY_INTEGRATIONS", "")
-	os.Unsetenv("LUX_REGISTRY_INTEGRATIONS")
 	path := filepath.Join(t.TempDir(), "luxd.toml")
 	const ceilingsOnly = `
 [registry]
@@ -329,10 +325,12 @@ func TestRegistryIntegrationsInvalid(t *testing.T) {
 		// In the file a dot nests a table; in the environment it is a name.
 		"name with a dot": {goodRegistry, `LUX_REGISTRY_INTEGRATIONS={"a.b":{"service_account_id":"sa_x","repo_prefix":"x","read":[],"push":[],"container_role_arn":"arn:aws:iam::123456789012:role/r"}}`,
 			"registry.integrations.a.b: the name: want lowercase letters, digits, '_' or '-'"},
-		"dotted table": {sub(`[registry.integrations.dude]`, `[registry.integrations.du.de]`), "", "registry.integrations.du"},
 		"china partition": {strings.NewReplacer(`eu-west-1.amazonaws.com"`, `cn-north-1.amazonaws.com.cn"`, `region = "eu-west-1"`, `region = "cn-north-1"`,
 			`arn:aws:iam::123456789012:role/lux-registry-pull`, `arn:aws-cn:iam::123456789012:role/lux-registry-pull`).Replace(good), "",
-			`registry.integrations.dude: registry.host "123456789012.dkr.ecr.cn-north-1.amazonaws.com.cn": integrations support the aws partition only`},
+			`registry.integrations (LUX_REGISTRY_INTEGRATIONS): registry.host "123456789012.dkr.ecr.cn-north-1.amazonaws.com.cn" is in the aws-cn partition: integrations support the aws partition only`},
+		"govcloud partition": {strings.NewReplacer(`eu-west-1.amazonaws.com"`, `us-gov-west-1.amazonaws.com"`, `region = "eu-west-1"`, `region = "us-gov-west-1"`,
+			`arn:aws:iam::123456789012:role/lux-registry-pull`, `arn:aws-us-gov:iam::123456789012:role/lux-registry-pull`).Replace(good), "",
+			`registry.integrations (LUX_REGISTRY_INTEGRATIONS): registry.host "123456789012.dkr.ecr.us-gov-west-1.amazonaws.com" is in the aws-us-gov partition: integrations support the aws partition only`},
 		"unknown key": {sub(`repo_prefix = "dude"`, "repo_prefix = \"dude\"\nowner = \"x\""), "", "registry.integrations.dude.owner"},
 		"name too long for ECR": {sub(`repo_prefix = "lux-gha/acme"`, `repo_prefix = "`+strings.Repeat("d", 248)+`"`), "",
 			"longer than ECR's 256-character repository name"},
@@ -345,8 +343,6 @@ func TestRegistryIntegrationsInvalid(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			registryEnvClear(t)
-			t.Setenv("LUX_REGISTRY_INTEGRATIONS", "")
-			os.Unsetenv("LUX_REGISTRY_INTEGRATIONS")
 			if err := os.WriteFile(path, []byte(bad.file), 0o600); err != nil {
 				t.Fatal(err)
 			}

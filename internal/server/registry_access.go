@@ -10,10 +10,11 @@ import (
 	"github.com/marcioapm/lux/internal/spec"
 )
 
-// Problems is what makes integration in unusable with the registry host,
-// each naming key (registry.integrations.<name>). Its ceiling comes
-// canonical when every entry is valid and as written when not, so entry
-// problems index what the operator wrote; later checks quote the entry.
+// Problems is what makes in unusable with the registry host, each naming
+// key (registry.integrations.<name>). Its ceiling comes canonical when
+// every entry is valid and as written when not, so entry problems index
+// what the operator wrote; later checks quote the entry. The host's
+// partition is checked once, for all integrations, by the config.
 func (in RegistryIntegration) Problems(key, host string) []string {
 	var problems []string
 	if in.ServiceAccountID == "" || strings.TrimSpace(in.ServiceAccountID) != in.ServiceAccountID || !strings.HasPrefix(in.ServiceAccountID, "sa_") {
@@ -35,9 +36,6 @@ func (in RegistryIntegration) Problems(key, host string) []string {
 	}
 	m := containerRoleRe.FindStringSubmatch(in.ContainerRoleARN)
 	switch {
-	case strings.HasSuffix(host, ".amazonaws.com.cn"):
-		// Compiled ARNs are arn:aws:...; a China host would get them wrong.
-		problems = append(problems, fmt.Sprintf("%s: registry.host %q: integrations support the aws partition only", key, host))
 	case m == nil:
 		problems = append(problems, fmt.Sprintf("%s.container_role_arn %q: want arn:aws:iam::<account>:role/<name>", key, in.ContainerRoleARN))
 	case !strings.HasPrefix(host, m[1]+"."):
@@ -47,8 +45,9 @@ func (in RegistryIntegration) Problems(key, host string) []string {
 }
 
 // registryIntegration is the ceiling configured for the principal: by its
-// authenticated tenant and service account, never by anything the request
-// names. ok false: none (a person, an operator, another account).
+// authenticated service account (a tenant key, not an operator), never by
+// anything the request names. ok false: none (a person, an operator,
+// another account).
 func (c RegistryConfig) registryIntegration(p Principal) (RegistryIntegration, bool) {
 	if p.ServiceAccountID == "" || p.TenantID == "" || p.Operator {
 		return RegistryIntegration{}, false
