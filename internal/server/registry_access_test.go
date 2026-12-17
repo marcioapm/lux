@@ -124,7 +124,9 @@ func TestRegistryAccessRefused(t *testing.T) {
 		"other account":           {"k_other", ok, 403, "registry_access_denied", "has none"},
 		"same name, other tenant": {"k_t2", ok, 403, "registry_access_denied", "has none"},
 		"person's key":            {"k_ada", ok, 403, "registry_access_denied", "has none"},
-		"operator key":            {"k_op", ok, 403, "registry_access_denied", "has none"},
+		// Pins the outcome only: an operator key has no service account, so
+		// that check refuses it before the p.Operator clause is reached.
+		"operator key": {"k_op", ok, 403, "registry_access_denied", "has none"},
 		// Sent at read[1], canonical read[0]: quoted by entry, not index.
 		"outside read":       {"k_gha", `{"read": ["widgets/app", "secret/app"], "push": []}`, 403, "registry_access_denied", `registry.access.read "secret/app": outside the integration's read ceiling`},
 		"x/* is not xy/":     {"k_gha", `{"read": ["widgetsx/app"], "push": []}`, 403, "registry_access_denied", "widgetsx/app"},
