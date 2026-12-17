@@ -2743,6 +2743,31 @@ components:
           description: Names the push in its git.push event. Generated if absent.
           type: string
       type: object
+    Registry:
+      additionalProperties: false
+      properties:
+        access:
+          $ref: "#/components/schemas/RegistryAccess"
+          description: "The repository paths this Run may read and push, relative to its integration's repository prefix. Only a service account with an operator-configured ceiling may set it, and only within that ceiling. Omitted: no registry grant (the Run behaves as before). Recorded and validated only: no credential reaches the container yet."
+      type: object
+    RegistryAccess:
+      additionalProperties: false
+      properties:
+        push:
+          description: Paths the Run may push to; each must also be within read. At most 32.
+          items:
+            type: string
+          type:
+            - array
+            - "null"
+        read:
+          description: Paths the Run may pull from. At most 32.
+          items:
+            type: string
+          type:
+            - array
+            - "null"
+      type: object
     RegistryAuth:
       additionalProperties: false
       properties:
@@ -3782,6 +3807,9 @@ components:
           $ref: "#/components/schemas/Network"
         placement:
           $ref: "#/components/schemas/Placement"
+        registry:
+          $ref: "#/components/schemas/Registry"
+          description: "Registry repository access granted to the Run by its integration (docs/runspec.md#registry-access). Not stored in the spec: GET /v1/runs/{id} shows it as registryAccess."
         resources:
           $ref: "#/components/schemas/Resources"
           description: "What the Run gets, and the scheduler reserves on its host. Unset fields take luxd's defaults: cpus 2, memory 8Gi, disk 20Gi, pids 4096, diskGrace 0, unless its operator changed them (LUX_DEFAULT_CPUS, LUX_DEFAULT_MEMORY, LUX_DEFAULT_DISK, LUX_DEFAULT_PIDS, LUX_DEFAULT_DISK_GRACE). disk bounds the writable layer plus state volumes: a Run over it for longer than diskGrace, or at twice it, is stopped and fails."
