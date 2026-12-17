@@ -545,6 +545,54 @@ valid until it expires: at most the session's hour, or ECR's 12 hours if
 ECR does not bound it by the session. To cut access at once, revoke the
 pull role's active sessions (IAM "Revoke active sessions").
 
+### Registry access ceilings
+
+Optional, off by default. `[registry.integrations.<name>]` lets one
+service account's Runs ask for `registry.access`
+([the RunSpec](runspec.md#registry-access)): repository paths of the
+operator's ECR registry to read and push. Each integration (a CI bridge,
+a bot) chooses its own paths per Run; the operator sets only the most it
+may ever ask for. Without any integration, every Run carrying
+`registry.access` is refused (403 `registry_access_denied`).
+
+**This release only validates and records grants.** No credential is
+minted or delivered to containers, and luxd makes no AWS call for them;
+the container role is named now so that grants can be checked against
+it, and is used in a later release.
+
+```toml
+[registry.integrations.lux-gha]
+service_account_id = "sa_…"        # the integration's service account
+repo_prefix = "lux-gha/acme"       # every path is <host>/<repo_prefix>/<path>
+read = ["base/*", "acme/*"]        # the most a Run may read
+push = ["acme/*"]                  # the most a Run may push; within read
+container_role_arn = "arn:aws:iam::<account>:role/<name>"
+```
+
+| Key | |
+| --- | --- |
+| `service_account_id` | The service account (`sa_…`) whose keys may submit grants. Matched on the authenticated key's account, never on a name or label in the request. At most one integration per account. |
+| `repo_prefix` | An exact path; requests are relative to it. |
+| `read`, `push` | Required lists (`[]` allowed) of exact paths or `stem/*`, in the RunSpec's grammar, at most 32 each. Every `push` entry must be within `read`. |
+| `container_role_arn` | `arn:aws:iam::<account>:role/<name>`, in the registry host's account. |
+
+`LUX_REGISTRY_INTEGRATIONS` replaces the whole table with a JSON object of
+the same, e.g. `{"lux-gha":{"service_account_id":"sa_…","repo_prefix":"lux-gha/acme","read":["acme/*"],"push":[],"container_role_arn":"arn:aws:iam::…"}}`.
+The region is `[registry.ecr] region`; the host, `[registry] host`.
+
+Refused at startup, naming the key: integrations without `[registry]`
+provider `ecr`, an empty table, a name outside `[a-z0-9._-]`, a missing
+or non-`sa_` account id, two integrations for one account, an invalid
+prefix or list entry, a missing list, more than 32 entries, a `push` entry
+outside `read`, a `<repo_prefix>/<path>` longer than 256 characters, and a
+role ARN that is not an `aws`-partition IAM role in the registry's
+account.
+
+A Run's grant is fixed when it is submitted, with the tenant and service
+account that submitted it and a revision (0); later changes to the
+ceiling do not rewrite recorded grants. Removing an integration refuses
+new grants from its account.
+
 ## Where bytes live
 
 Every placement ends with a **snapshot** of its state volumes, its
