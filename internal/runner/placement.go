@@ -127,6 +127,10 @@ type placement struct {
 	// oomKills: the highest memory.oom_kill count seen in the output file
 	// (onOOMKill); starts at what state.json says luxd already has.
 	oomKills int64
+	// oomPending: counts seen and not yet delivered, in order;
+	// oomSending: deliverOOMKills is running.
+	oomPending []oomKill
+	oomSending bool
 	// published: the artifact ids of lux.artifact records seen, toward
 	// maxPublished. Only the one goroutine handling them uses it.
 	published map[string]bool
@@ -1608,26 +1612,56 @@ func (p *placement) onOOMKill(ctx context.Context, data json.RawMessage) {
 		return
 	}
 	p.oomKills = d.Count
-	limit := p.memoryLimit
-	p.mu.Unlock()
 	ev := map[string]any{"count": d.Count}
+	limit := p.memoryLimit
 	if d.LimitBytes != nil {
 		limit = *d.LimitBytes
 	}
 	if limit > 0 {
 		ev["limitBytes"] = limit
 	}
-	c, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	if p.report(c, proto.MsgRunEvent, proto.RunEvent{Type: proto.EvMemoryOOMKill, Data: ev}) != nil {
-		return
-	}
-	p.mu.Lock()
-	if p.state != nil && d.Count > p.state.OOMKillsReported {
-		p.state.OOMKillsReported = d.Count
-		_ = p.saveStateLocked()
-	}
+	p.oomPending = append(p.oomPending, oomKill{count: d.Count, data: ev})
+	start := !p.oomSending
+	p.oomSending = true
 	p.mu.Unlock()
+	if start {
+		go p.deliverOOMKills(context.WithoutCancel(ctx))
+	}
+}
+
+// oomKill is a memory.oom_kill count waiting to be delivered.
+type oomKill struct {
+	count int64
+	data  map[string]any
+}
+
+// deliverOOMKills reports the pending counts in order, each retried until
+// luxd acks it (reportRetrying, as disk.exceeded), off the tailer. Only an
+// acked count goes to state.json; a fenced-off placement drops the rest.
+func (p *placement) deliverOOMKills(ctx context.Context) {
+	for {
+		p.mu.Lock()
+		if len(p.oomPending) == 0 {
+			p.oomSending = false
+			p.mu.Unlock()
+			return
+		}
+		k := p.oomPending[0]
+		p.oomPending = p.oomPending[1:]
+		p.mu.Unlock()
+		if err := p.reportRetrying(ctx, proto.RunEvent{Type: proto.EvMemoryOOMKill, Data: k.data}); err != nil {
+			p.mu.Lock()
+			p.oomPending, p.oomSending = nil, false
+			p.mu.Unlock()
+			return
+		}
+		p.mu.Lock()
+		if p.state != nil && k.count > p.state.OOMKillsReported {
+			p.state.OOMKillsReported = k.count
+			_ = p.saveStateLocked()
+		}
+		p.mu.Unlock()
+	}
 }
 
 func (p *placement) outputPath(ctx context.Context, epoch int) (string, error) {
