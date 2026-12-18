@@ -274,16 +274,27 @@ func (s *Shim) delegateAt(root string, probe func(int) error) {
 	}
 }
 
-func (s *Shim) placementMemoryOOM(root string) *int64 {
-	n := memoryOOM(filepath.Join(root, "memory.events.local"))
+// runMemoryEvents are the memory.events.local files of the cgroups that
+// enforce the Run's own memory limit: the root's, plus workload/main's
+// when delegated. A nested container's limit is its own cgroup's.
+func (s *Shim) runMemoryEvents(root string) []string {
+	paths := []string{filepath.Join(root, "memory.events.local")}
 	if s.workCgroup != nil {
-		leaf := memoryOOM(filepath.Join(root, mainCgroup, "memory.events.local"))
-		if n == nil || leaf == nil {
+		paths = append(paths, filepath.Join(root, mainCgroup, "memory.events.local"))
+	}
+	return paths
+}
+
+func (s *Shim) placementMemoryOOM(root string) *int64 {
+	var sum int64
+	for _, p := range s.runMemoryEvents(root) {
+		n := memoryOOM(p)
+		if n == nil {
 			return nil
 		}
-		*n += *leaf
+		sum += *n
 	}
-	return n
+	return &sum
 }
 
 // memoryOOM reads the cumulative local oom count, or nil if unavailable.

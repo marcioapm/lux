@@ -28,7 +28,7 @@ func writeEvents(t *testing.T, dir string, oom, oomKill int64) {
 func TestOOMWatchRootOnly(t *testing.T) {
 	root := fakeCgroup(t, "cpu memory pids")
 	writeEvents(t, root, 4, 2) // carried over from an earlier start
-	w, err := newOOMWatch((&Shim{}).oomWatchPaths(root))
+	w, err := newOOMWatch((&Shim{}).runMemoryEvents(root))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestOOMWatchRootAndMain(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeEvents(t, other, 3, 3)
-	w, err := newOOMWatch(s.oomWatchPaths(root))
+	w, err := newOOMWatch(s.runMemoryEvents(root))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,16 +134,14 @@ func TestWatchOOMKillsRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Shim{out: out}
-	done, ended := make(chan struct{}), make(chan struct{})
-	go func() { defer close(ended); s.watchOOMKills(root, 5*time.Millisecond, done) }()
+	s.startOOMWatch(root, 5*time.Millisecond)
 	time.Sleep(30 * time.Millisecond)
 	writeEvents(t, root, 8, 5)
 	waitFor(t, func() bool { k, _ := oomRecords(t, path); return len(k) == 1 }, "no record of the first kill")
 	writeEvents(t, root, 9, 7)
 	waitFor(t, func() bool { k, _ := oomRecords(t, path); return len(k) == 2 }, "no record of the second")
 	time.Sleep(30 * time.Millisecond)
-	close(done)
-	<-ended
+	s.stopOOMWatch()
 	kills, warnings := oomRecords(t, path)
 	if len(kills) != 2 || len(warnings) != 0 {
 		t.Fatalf("kills %v warnings %v", kills, warnings)
@@ -171,22 +169,68 @@ func TestWatchOOMKillsUnreadable(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := &Shim{out: out}
-			done, ended := make(chan struct{}), make(chan struct{})
-			go func() { defer close(ended); s.watchOOMKills(root, 5*time.Millisecond, done) }()
+			s.startOOMWatch(root, 5*time.Millisecond)
 			if name == "gone midway" {
 				time.Sleep(20 * time.Millisecond)
 				_ = os.Remove(filepath.Join(root, "memory.events.local"))
 			}
-			select {
-			case <-ended:
-			case <-time.After(5 * time.Second):
-				t.Fatal("the watcher kept running")
-			}
-			close(done)
+			waitFor(t, func() bool { _, w := oomRecords(t, path); return len(w) > 0 }, "no warning")
+			s.stopOOMWatch()
 			kills, warnings := oomRecords(t, path)
 			if len(kills) != 0 || len(warnings) != 1 || !strings.Contains(warnings[0], "out-of-memory kills") {
 				t.Fatalf("kills %v warnings %v", kills, warnings)
 			}
 		})
+	}
+}
+
+// A kill after the last tick, just before the shim exits, is still
+// recorded: finish closes the output (closeOutput) only after the watcher
+// polled once more.
+func TestCloseOutputPollsOOMKillsOnceMore(t *testing.T) {
+	root := fakeCgroup(t, "cpu memory pids")
+	writeEvents(t, root, 0, 0)
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	out, err := OpenOutput(path, NewRedactor(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Shim{out: out}
+	s.startOOMWatch(root, time.Hour)
+	writeEvents(t, root, 1, 1)
+	s.closeOutput()
+	s.stopOOMWatch() // a second stop does nothing
+	kills, _ := oomRecords(t, path)
+	if len(kills) != 1 || kills[0]["count"] != 1.0 {
+		t.Fatalf("kills %v", kills)
+	}
+}
+
+// setupCgroups (run's) starts the watcher after delegation, on the cgroups
+// delegation chose: a kill in workload/main is recorded.
+func TestSetupCgroupsWatchesAfterDelegation(t *testing.T) {
+	root := withChildren(t, fakeCgroup(t, "cpu memory pids"))
+	writeEvents(t, root, 0, 0)
+	writeEvents(t, filepath.Join(root, mainCgroup), 0, 0)
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	out, err := OpenOutput(path, NewRedactor(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	s := &Shim{cfg: proto.ShimConfig{DelegateCgroup: true, User: user}, out: out}
+	old := giveCgroup
+	t.Cleanup(func() { giveCgroup = old })
+	giveCgroup = func(string, int, int) error { return nil }
+	s.setupCgroups(root, func(int) error { return nil })
+	if s.workCgroup == nil {
+		t.Fatal("not delegated")
+	}
+	defer s.workCgroup.Close()
+	writeEvents(t, filepath.Join(root, mainCgroup), 1, 1)
+	s.stopOOMWatch()
+	kills, warnings := oomRecords(t, path)
+	if len(kills) != 1 || kills[0]["count"] != 1.0 {
+		t.Fatalf("kills %v warnings %v", kills, warnings)
 	}
 }
