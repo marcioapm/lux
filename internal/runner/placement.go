@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -77,8 +78,24 @@ type placement struct {
 	shimConn     net.Conn
 	shimEnc      *json.Encoder
 	done         chan struct{}
-	session      string      // latest session id the adapter reported
-	user         passwd.User // who the workload runs as
+	session      string // latest session id the adapter reported
+	sessionLost  bool   // the adapter could not resume the assigned one
+	// liveIdle and liveBusy carry the agent's activity to the live
+	// snapshot loop (livesnapshot.go); cancelLive ends the loop's work
+	// when a stop is requested. Set by supervise.
+	liveIdle, liveBusy chan struct{}
+	cancelLive         context.CancelFunc
+	// execMu: held for writing while a live snapshot has the container
+	// paused, for reading by each podman exec into it (which fails on a
+	// paused container) and each write to its shim (sendShim), so none
+	// waits on a frozen workload. frozen: every unpause after one failed,
+	// or a restart found it paused and could not resume it.
+	execMu sync.RWMutex
+	frozen atomic.Bool
+	// shimMu serializes writes to the shim, so that p.mu is never held
+	// while one waits on the workload.
+	shimMu sync.Mutex
+	user   passwd.User // who the workload runs as
 	// groups are the workload's supplementary gids from the image's
 	// /etc/group (imageGroups), recomputed on every placement.
 	groups []int
@@ -94,8 +111,11 @@ type placement struct {
 	// over); lastRw: the writable layer's share of it at its latest
 	// successful probe, what a stop frees at once. pressureStop: the guard
 	// asked luxd to stop it.
-	lastDisk     int64
-	lastRw       int64
+	lastDisk int64
+	lastRw   int64
+	// lastState: the state volumes' share of lastDisk, what a live
+	// snapshot exports (0: not known).
+	lastState    int64
 	pressureStop bool
 	// diskProbeFailed: a running sample's disk probe failed, logged once.
 	diskProbeFailed bool
@@ -396,6 +416,7 @@ func (p *placement) restoreState() {
 	st := &runState{RunID: p.runID, TenantID: p.tenantID, Epoch: p.epoch, Phase: "assigned", Times: map[string]int64{}}
 	stored, _, _ := a.Spec.SplitSecrets()
 	st.Spec = &stored
+	st.LiveSnapshotSec = a.LiveSnapshotSec
 	if prev != nil {
 		st.VolumesSnapshot, st.VolumesEpoch = prev.VolumesSnapshot, prev.VolumesEpoch
 	}
@@ -695,18 +716,34 @@ func (p *placement) run(ctx context.Context) {
 // supervise follows a started container to its end: tails its output for
 // adapter events, waits for it to exit, then snapshots and reports.
 func (p *placement) supervise(ctx context.Context) {
+	// Live snapshots while the container runs, ended by its exit or a
+	// stop: the exit snapshot follows. Its channels are made before the
+	// tailer, which feeds them, starts.
+	liveCtx, stopLive := context.WithCancel(ctx)
+	defer stopLive()
+	p.mu.Lock()
+	p.liveIdle, p.liveBusy = make(chan struct{}, 1), make(chan struct{}, 1)
+	p.cancelLive = stopLive
+	stopping := p.stopWhy != ""
+	p.mu.Unlock()
+	if stopping {
+		stopLive()
+	}
 	exited := make(chan struct{})
 	tailDone := make(chan struct{})
 	go func() { defer close(tailDone); p.tailEvents(ctx, exited) }()
 	checkCtx, stopChecks := context.WithCancel(ctx)
 	defer stopChecks()
 	go p.checkServers(checkCtx)
+	liveDone := make(chan struct{})
+	go func() { defer close(liveDone); p.liveSnapshots(liveCtx) }()
 
 	ctr := p.container()
 	code, err := p.r.pm.Wait(ctx, ctr)
 	if err != nil {
 		p.logf("podman wait failed", "err", err)
 	}
+	stopLive()
 	p.mark("exited")
 	// Nothing on the Run's network any more: its rules and stub go (its
 	// bridge, until removed, falls to the fail-closed drop).
@@ -716,6 +753,7 @@ func (p *placement) supervise(ctx context.Context) {
 	// reads to its end and returns, so no final event is missed.
 	close(exited)
 	<-tailDone
+	<-liveDone
 
 	exit := p.readExit(code)
 	if st, err := p.r.pm.Inspect(ctx, ctr); err == nil && ranOutOfMemory(exit, st.OOMKilled) {
@@ -792,6 +830,11 @@ func (p *placement) finish(ctx context.Context, exit *exitRecord) {
 		return
 	}
 	if !snapshotReported {
+		// Live snapshots still on the host go: the exit snapshot that
+		// follows is the newer state, and luxd makes none of them the
+		// Run's once its placement stops, so their uploads would only
+		// hold up the exit snapshot's.
+		p.dropLive()
 		p.collectCheckpoints(ctx)
 	}
 	if !snapshotReported && !p.reportSnapshot(ctx, exportCtx, exit) {
@@ -964,7 +1007,9 @@ func (p *placement) finishWithoutContainer(ctx context.Context, state, msg strin
 func (p *placement) stopPrevious(ctx context.Context) error {
 	name := containerName(p.runID)
 	st, err := p.r.pm.Inspect(ctx, name)
-	if err != nil || !st.Running {
+	// A paused one (a live export's, never resumed) is not running, and
+	// would write once resumed: killed too.
+	if err != nil || !st.Running && st.Status != "paused" {
 		return err
 	}
 	if err := p.r.pm.Kill(ctx, name, "KILL"); err != nil {
@@ -1366,14 +1411,35 @@ func (p *placement) readShim(c net.Conn) {
 	}
 }
 
+// errShimFrozen: the container was left paused (frozen): its shim reads
+// nothing until it is resumed.
+var errShimFrozen = errors.New("the container is paused")
+
+// sendShim writes m to the shim. It waits for a live export under way
+// (the shim is frozen while it runs), and never holds p.mu while it
+// writes: the heartbeat (liveState) and every lookup of the placement go
+// on while the shim is slow to read.
 func (p *placement) sendShim(m proto.ShimMsg) error {
+	p.execMu.RLock()
+	defer p.execMu.RUnlock()
+	if p.frozen.Load() {
+		return errShimFrozen
+	}
+	p.shimMu.Lock()
+	defer p.shimMu.Unlock()
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.shimEnc == nil {
+	enc := p.shimEnc
+	p.mu.Unlock()
+	if enc == nil {
 		return errors.New("shim not connected")
 	}
-	return p.shimEnc.Encode(m)
+	shimWriting(m)
+	return enc.Encode(m)
 }
+
+// shimWriting is called as sendShim starts writing m, with its locks held.
+// A variable for tests.
+var shimWriting = func(proto.ShimMsg) {}
 
 func (p *placement) closeShim() {
 	p.mu.Lock()
@@ -1419,7 +1485,18 @@ func (p *placement) requestStop(ctx context.Context, reason string) {
 	if phase == "starting" && p.cancelStart != nil {
 		p.cancelStart()
 	}
+	// A live snapshot under way would compete with the exit snapshot for
+	// the disk: the exit snapshot is the newer state.
+	live := p.cancelLive != nil
+	if live {
+		p.cancelLive()
+	}
 	p.mu.Unlock()
+	// Nor are earlier ones uploaded: luxd makes none of them the Run's
+	// once it is stopping.
+	if live {
+		p.dropLive()
+	}
 	p.wake()
 	if reason == stopSpotReclaim {
 		// Every phase: a starting or building placement is cancelled above,
@@ -1462,7 +1539,16 @@ func (p *placement) sendStop(ctx context.Context, reason string) {
 		grace = p.assign.Spec.Workload.Grace.Duration
 	}
 	short := p.r.evictionGrace(grace)
+	if p.stopFrozen(ctx, reason) {
+		return
+	}
 	if err := p.sendShim(proto.ShimMsg{Type: proto.ShimStop, Reason: reason, GraceSec: short.Seconds()}); err != nil {
+		// Frozen meanwhile: the stop ended a live export whose unpause then
+		// failed, while it waited for that export. podman stop would be
+		// refused for the paused container.
+		if errors.Is(err, errShimFrozen) && p.stopFrozen(ctx, reason) {
+			return
+		}
 		if ctr := p.container(); ctr != "" {
 			go p.r.pm.Stop(context.WithoutCancel(ctx), ctr, min(grace, short))
 		}
@@ -1556,6 +1642,7 @@ func (p *placement) tailEvents(ctx context.Context, exited <-chan struct{}) {
 			p.mu.Unlock()
 			ae = &proto.AdapterEvent{SessionID: d.SessionID}
 		case proto.EvActivity:
+			p.noteActivity(d.Activity)
 			ae = &proto.AdapterEvent{Activity: d.Activity}
 		case proto.EvInputAck:
 			ae = &proto.AdapterEvent{InputAck: d.RequestID, InputPhase: d.Phase, InputError: d.Error, InputText: d.Text,
@@ -1566,6 +1653,17 @@ func (p *placement) tailEvents(ctx context.Context, exited <-chan struct{}) {
 			ae = &proto.AdapterEvent{InputProgress: &proto.InputProgress{RequestID: d.RequestID, Phase: proto.InputFailed, Error: d.Error, Attachments: d.Attachments}}
 		case proto.EvSync:
 			p.onSyncRecord(ctx, ev.Data)
+		case proto.EvSessionLost:
+			// The session the placement was given is not resumed: the one
+			// the agent reports next is the Run's.
+			p.mu.Lock()
+			p.sessionLost = true
+			p.mu.Unlock()
+			var lost map[string]any
+			_ = json.Unmarshal(ev.Data, &lost)
+			go func() {
+				_ = p.reportRetrying(context.WithoutCancel(ctx), proto.RunEvent{Type: proto.RunEvSessionLost, Data: lost})
+			}()
 		case proto.EvSyncFallback:
 			// Off the tailer: bundling takes long, and records keep coming.
 			go p.onSyncFallback(ctx, ev.Data)
@@ -1804,21 +1902,27 @@ func (p *placement) sampleSlow(ctx context.Context) {
 		wg       sync.WaitGroup
 		mu       sync.Mutex
 		disk, rw int64
+		state    int64 // the state volumes' share of disk
+		stateErr bool  // a state volume's probe failed
 		rwOK     bool  // the writable layer's probe answered
 		probeErr error // the first failing probe's error
 		st       podman.Stats
 		statsOK  bool
 	)
-	add := func(n int64, err error) {
+	add := func(kind string, n int64, err error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil {
 			if probeErr == nil {
 				probeErr = err
 			}
+			stateErr = stateErr || kind == "state"
 			return
 		}
 		disk += n
+		if kind == "state" {
+			state += n
+		}
 	}
 	for _, v := range vols {
 		if v.Kind == "cache" {
@@ -1827,10 +1931,11 @@ func (p *placement) sampleSlow(ctx context.Context) {
 		wg.Go(func() {
 			mp, err := p.r.mountpoint(ctx, v.Volume)
 			if err != nil {
-				add(0, err)
+				add(v.Kind, 0, err)
 				return
 			}
-			add(dirSize(ctx, mp))
+			n, err := dirSize(ctx, mp)
+			add(v.Kind, n, err)
 		})
 	}
 	if ctr != "" {
@@ -1843,7 +1948,7 @@ func (p *placement) sampleSlow(ctx context.Context) {
 			if err == nil {
 				rw, rwOK = n, true
 			}
-			add(n, err)
+			add("", n, err)
 		})
 		wg.Go(func() {
 			var err error
@@ -1863,6 +1968,12 @@ func (p *placement) sampleSlow(ctx context.Context) {
 	defer p.mu.Unlock()
 	if rwOK {
 		p.lastRw = rw
+	}
+	// The state volumes' bytes, for the live snapshots' size bound; 0
+	// (unknown) unless each of their probes answered.
+	p.lastState = 0
+	if !stateErr {
+		p.lastState = state
 	}
 	if !conclusive {
 		// Unknown, not the last value: an earlier sample over the limit must
@@ -1988,36 +2099,12 @@ func (p *placement) snapshot(ctx, exportCtx context.Context) (result *proto.Snap
 		sd.Manifest.MoveStop = stop
 		rec.MoveStop = stop
 	}
-	vols := p.state.Volumes
-	if !exportVolumes {
-		vols = nil
-	}
-	for _, v := range vols {
-		if v.Kind != "state" {
-			continue
-		}
-		blobID := ids.New(ids.Blob)
-		volumeStarted := time.Now()
-		p.snapshotObservation(ctx, "snapshot.volume.started", map[string]any{
-			"snapshot_id": snapID, "volume": v.Name, "codec": "zstd", "level": "default", "concurrency": 1,
-		})
-		size, sum, stats, err := p.r.writeBlobStats(blobID, zstd.SpeedDefault, func(w io.Writer) error { return p.r.pm.VolumeExport(exportCtx, v.Volume, w) })
-		outcome, terminal := snapshotOutcome(err, exportCtx)
-		p.snapshotObservation(ctx, "snapshot.volume."+terminal, map[string]any{
-			"snapshot_id": snapID, "volume": v.Name, "codec": "zstd", "level": "default", "concurrency": 1,
-			"outcome": outcome, "elapsed_ms": time.Since(volumeStarted).Milliseconds(),
-			"raw_bytes": stats.rawBytes, "compressed_bytes": stats.compressedBytes,
-			"stream_ms": stats.stream.Milliseconds(), "finalize_ms": stats.finalize.Milliseconds(), "sync_ms": stats.sync.Milliseconds(),
-		})
+	if exportVolumes {
+		vols, uploads, err := p.exportStateVolumes(ctx, exportCtx, snapID, p.state.Volumes, false)
 		if err != nil {
-			// No record lists the blobs already written: nothing else removes them.
-			for _, up := range rec.Uploads {
-				os.Remove(up.Path)
-			}
-			return nil, fmt.Errorf("export %s: %w", v.Name, err)
+			return nil, err
 		}
-		sd.Manifest.Volumes = append(sd.Manifest.Volumes, proto.VolumeSnapshot{Name: v.Name, Path: v.Path, BlobID: blobID, Size: size, SHA256: sum})
-		rec.Uploads = append(rec.Uploads, pendingUpload{BlobID: blobID, Path: p.r.blobPath(blobID), Size: size})
+		sd.Manifest.Volumes, rec.Uploads = vols, uploads
 	}
 	// Output.
 	if path, err := p.outputPath(ctx, p.epoch); err == nil {
@@ -2087,11 +2174,12 @@ func snapshotOutcome(err error, exportCtx context.Context) (outcome, terminal st
 }
 
 // sessionID is the latest session id the adapter reported (seen by
-// tailEvents), or the one this placement resumed.
+// tailEvents), or the one this placement resumed, unless the adapter said
+// that one was lost.
 func (p *placement) sessionID() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.session == "" && p.assign != nil && p.assign.Resume != nil {
+	if p.session == "" && !p.sessionLost && p.assign != nil && p.assign.Resume != nil {
 		return p.assign.Resume.SessionID
 	}
 	return p.session

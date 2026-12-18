@@ -130,7 +130,15 @@ type Runner struct {
 	// recordMu serializes read-modify-write of snapshot records (uploader,
 	// discard, report).
 	recordMu sync.Mutex
-	streams  streams
+	// liveExport: one live snapshot export at a time on the host
+	// (livesnapshot.go). Under liveMu: the placement whose export is under
+	// way, and what ends it; liveClosed, the runner is exiting.
+	liveExport sync.Mutex
+	liveMu     sync.Mutex
+	liveOwner  *placement
+	liveCancel context.CancelFunc
+	liveClosed bool
+	streams    streams
 	// nestedSeccomp is the seccomp profile for nested-containers Runs, or
 	// "" if this host does not offer them.
 	nestedSeccomp string
@@ -351,6 +359,8 @@ func (r *Runner) Run(ctx context.Context) error {
 		go r.watchSpot(ctx, r.cfg.EC2IMDS)
 	}
 	r.conn.loop(ctx)
+	// SIGTERM (a deploy): no container is left paused by a live export.
+	r.endLiveExports(10 * time.Second)
 	return nil
 }
 

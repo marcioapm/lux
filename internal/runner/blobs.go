@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -52,6 +53,12 @@ func (r *Runner) writeBlobLevel(blobID string, level zstd.EncoderLevel, produce 
 // stream measures the overlapping producer/read/compress/hash/write pipeline,
 // not compressor CPU time. Finalization and file sync are measured separately.
 func (r *Runner) writeBlobStats(blobID string, level zstd.EncoderLevel, produce func(io.Writer) error) (size int64, sum string, stats blobStats, err error) {
+	return r.writeBlobStatsSync(blobID, level, true, produce)
+}
+
+// writeBlobStatsSync is writeBlobStats, with the file synced to disk only
+// if sync: else the caller syncs it (syncFiles) before any record lists it.
+func (r *Runner) writeBlobStatsSync(blobID string, level zstd.EncoderLevel, sync bool, produce func(io.Writer) error) (size int64, sum string, stats blobStats, err error) {
 	path := r.blobPath(blobID)
 	tmp := path + ".tmp"
 	f, err := os.Create(tmp)
@@ -82,18 +89,40 @@ func (r *Runner) writeBlobStats(blobID string, level zstd.EncoderLevel, produce 
 		os.Remove(tmp)
 		return 0, "", stats, err
 	}
-	start = time.Now()
-	err = f.Sync()
-	stats.sync = time.Since(start)
-	if err != nil {
-		f.Close()
-		return 0, "", stats, err
+	if sync {
+		start = time.Now()
+		err = fsync(f)
+		stats.sync = time.Since(start)
+		if err != nil {
+			f.Close()
+			os.Remove(tmp)
+			return 0, "", stats, err
+		}
 	}
 	f.Close()
 	if err := os.Rename(tmp, path); err != nil {
 		return 0, "", stats, err
 	}
 	return cw.n, hex.EncodeToString(h.Sum(nil)), stats, nil
+}
+
+// fsync syncs a blob's file to disk. A variable for tests.
+var fsync = (*os.File).Sync
+
+// syncFiles syncs each upload's file to disk.
+func syncFiles(uploads []pendingUpload) error {
+	for _, up := range uploads {
+		f, err := os.Open(up.Path)
+		if err != nil {
+			return err
+		}
+		err = fsync(f)
+		f.Close()
+		if err != nil {
+			return fmt.Errorf("sync %s: %w", up.BlobID, err)
+		}
+	}
+	return nil
 }
 
 type countWriter struct {
@@ -150,11 +179,17 @@ func readRecordFile(path string) (*snapshotRecord, error) {
 	return &rec, nil
 }
 
-// uploader uploads blobs in the background, oldest first, retrying until
+// uploader uploads blobs in the background, in uploadOrder, retrying until
 // luxd has them. Runs across restarts: pending uploads are on disk.
 type uploader struct {
 	r  *Runner
 	kc chan struct{}
+	// liveCancel ends the live snapshot upload under way, if any
+	// (preemptLive); preempted, set by preemptLive, ends a pass before its
+	// next live upload: the records it started from may be out of date.
+	mu         sync.Mutex
+	liveCancel context.CancelFunc
+	preempted  bool
 }
 
 func newUploader(r *Runner) *uploader { return &uploader{r: r, kc: make(chan struct{}, 1)} }
@@ -164,6 +199,20 @@ func (u *uploader) kick() {
 	case u.kc <- struct{}{}:
 	default:
 	}
+}
+
+// preemptLive ends a live snapshot's upload under way, and starts a new
+// pass: an exit snapshot was reported (it goes first), or the live
+// snapshot was deleted. The live one is uploaded again later, if it is
+// still wanted.
+func (u *uploader) preemptLive() {
+	u.mu.Lock()
+	if u.liveCancel != nil {
+		u.liveCancel()
+	}
+	u.preempted = true
+	u.mu.Unlock()
+	u.kick()
 }
 
 func (u *uploader) loop(ctx context.Context) {
@@ -185,6 +234,10 @@ func (u *uploader) pass(ctx context.Context) {
 	// something to upload: a Run keeps up to maxPublished records besides
 	// its snapshots', long after their uploads finished.
 	staleEpochs := map[string]int{}
+	// A preemption from here on ends this pass at its next live upload.
+	u.mu.Lock()
+	u.preempted = false
+	u.mu.Unlock()
 	records := u.r.snapshotRecords()
 	for _, snapID := range uploadOrder(records) {
 		rec := records[snapID]
@@ -202,6 +255,13 @@ func (u *uploader) pass(ctx context.Context) {
 		if !rec.Discard && allUploaded(rec) {
 			continue
 		}
+		// A live snapshot that can no longer become its Run's (an exit
+		// snapshot of its placement is recorded, or the placement is
+		// stopping or over) is deleted rather than uploaded.
+		if rec.Live != nil && u.r.liveObsolete(rec, records) {
+			removeSnapshotFiles(u.r, snapID, rec)
+			continue
+		}
 		stale, ok := staleEpochs[rec.RunID]
 		if !ok {
 			stale = u.r.staleEpoch(rec.RunID)
@@ -216,7 +276,37 @@ func (u *uploader) pass(ctx context.Context) {
 				continue
 			}
 			started := time.Now()
-			err := u.upload(ctx, up)
+			upCtx, cancel := ctx, context.CancelFunc(func() {})
+			if rec.Live != nil {
+				upCtx, cancel = context.WithCancel(ctx)
+				u.mu.Lock()
+				preempted := u.preempted
+				if !preempted {
+					u.liveCancel = cancel
+				}
+				u.mu.Unlock()
+				if preempted {
+					// An exit snapshot reported, or this one deleted, since
+					// the pass read the records: the next pass starts again
+					// from them, with what goes first.
+					cancel()
+					u.r.log.Info("live snapshot upload preempted", "run", rec.RunID, "snapshot_id", snapID, "blob", up.BlobID)
+					return
+				}
+			}
+			err := u.upload(upCtx, up)
+			if rec.Live != nil {
+				u.mu.Lock()
+				u.liveCancel = nil
+				u.mu.Unlock()
+			}
+			preempted := upCtx.Err() != nil && ctx.Err() == nil
+			cancel()
+			if preempted {
+				// preemptLive: the next pass starts with what goes first.
+				u.r.log.Info("live snapshot upload preempted", "run", rec.RunID, "snapshot_id", snapID, "blob", up.BlobID)
+				return
+			}
 			outcome := "success"
 			if err != nil {
 				outcome = "failed"
@@ -251,23 +341,51 @@ func (u *uploader) pass(ctx context.Context) {
 	}
 }
 
-// uploadOrder: snapshots' records before published artifacts' (a resume
-// elsewhere waits for a snapshot), each group oldest first.
+// uploadOrder: exit snapshots' (and git checkpoints') records first, of
+// every Run on the host: a resume elsewhere waits for them, and a spot
+// reclaim leaves two minutes. Then live snapshots' (a restore point only
+// until the exit snapshot is), then published artifacts'. Each group
+// oldest first.
 func uploadOrder(records map[string]*snapshotRecord) []string {
 	ids := slices.Collect(maps.Keys(records))
 	slices.SortFunc(ids, func(a, b string) int {
 		ra, rb := records[a], records[b]
-		return cmp.Or(cmp.Compare(btoi(ra.Published != nil), btoi(rb.Published != nil)),
+		return cmp.Or(cmp.Compare(uploadRank(ra), uploadRank(rb)),
 			cmp.Compare(ra.Created, rb.Created), strings.Compare(a, b))
 	})
 	return ids
 }
 
-func btoi(b bool) int {
-	if b {
+func uploadRank(rec *snapshotRecord) int {
+	switch {
+	case rec.Published != nil:
+		return 2
+	case rec.Live != nil:
 		return 1
 	}
 	return 0
+}
+
+// isExitSnapshot: rec is a placement's exit snapshot's record (not a live
+// snapshot's, a checkpoint's or a published artifact's).
+func isExitSnapshot(rec *snapshotRecord) bool {
+	return rec.Live == nil && rec.Checkpoint == nil && rec.Published == nil
+}
+
+// liveObsolete: live snapshot rec can no longer become its Run's: its
+// placement recorded an exit snapshot, or it is stopping, over or fenced
+// off (its Run's local state says), so luxd will not promote it.
+func (r *Runner) liveObsolete(rec *snapshotRecord, records map[string]*snapshotRecord) bool {
+	for _, o := range records {
+		if isExitSnapshot(o) && o.RunID == rec.RunID && o.Epoch == rec.Epoch {
+			return true
+		}
+	}
+	st, err := readRunState(r.runDir(rec.RunID))
+	if err != nil {
+		return true // the Run's local state is gone
+	}
+	return st.Epoch != rec.Epoch || st.Stale || st.StopReason != "" || st.Phase != "started"
 }
 
 func allUploaded(rec *snapshotRecord) bool {
@@ -282,8 +400,9 @@ func allUploaded(rec *snapshotRecord) bool {
 // markReported records that luxd has a snapshot's report; and so an
 // earlier snapshot record of the same placement (same epoch: a restarted
 // runner finished it again), whose report went through before the runner
-// could mark it. Other placements' records, and published artifacts'
-// (reported on their own), are theirs alone.
+// could mark it. Other placements' records, and published artifacts',
+// checkpoints' and live snapshots' (reported on their own), are theirs
+// alone.
 func (r *Runner) markReported(snapID string) {
 	var runID string
 	var epoch int
@@ -292,7 +411,7 @@ func (r *Runner) markReported(snapID string) {
 		runID, epoch = rec.RunID, rec.Epoch
 	})
 	for id, rec := range r.snapshotRecords() {
-		if id != snapID && !rec.Reported && rec.Published == nil && rec.Checkpoint == nil && rec.RunID == runID && rec.Epoch == epoch {
+		if id != snapID && !rec.Reported && isExitSnapshot(rec) && rec.RunID == runID && rec.Epoch == epoch {
 			r.updateRecord(id, func(rec *snapshotRecord) { rec.Reported = true })
 		}
 	}
@@ -304,6 +423,8 @@ func (r *Runner) markReported(snapID string) {
 func (r *Runner) snapshotAcked(snapID string, ack proto.Ack) {
 	if !ack.Refused {
 		r.markReported(snapID)
+		// It goes before any live snapshot's upload under way.
+		r.uploads.preemptLive()
 		return
 	}
 	r.log.Warn("luxd refused the snapshot report; deleting its files", "snapshot", snapID)
@@ -488,7 +609,7 @@ func (r *Runner) readopt(ctx context.Context) {
 		}
 		// No assignment after a restart: the spec it had, without secrets.
 		if st.Spec != nil {
-			p.assign = &proto.Assign{RunID: st.RunID, TenantID: st.TenantID, Epoch: st.Epoch, Spec: *st.Spec}
+			p.assign = &proto.Assign{RunID: st.RunID, TenantID: st.TenantID, Epoch: st.Epoch, Spec: *st.Spec, LiveSnapshotSec: st.LiveSnapshotSec}
 		}
 		// A state written before the container id was recorded: the Run's
 		// name, which nothing else on this host holds before readopt ends.
@@ -505,6 +626,9 @@ func (r *Runner) readopt(ctx context.Context) {
 			go func() { defer close(p.done); p.finish(context.WithoutCancel(ctx), st.Exit) }()
 		case "started":
 			cs, _ := r.pm.Inspect(ctx, st.Container)
+			if cs.Exists && cs.Status == "paused" {
+				cs = p.resumeAdopted(ctx, st.Container)
+			}
 			if !cs.Exists {
 				p.phase = "done"
 				close(p.done)

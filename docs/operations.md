@@ -11,7 +11,11 @@ of order or be missing, and the runner never waits for their delivery to stop.
 - `snapshot.local.started`, then `snapshot.local.completed` or
   `snapshot.local.failed`: local snapshot creation, excluding report ACK retries
   and background uploads. Terminal events have `elapsed_ms` and `outcome`
-  (`success`, `failed`, or `cancelled`). Completion follows the existing snapshot
+  (`success`, `failed`, or `cancelled`). A live snapshot's
+  ([live snapshots](concepts.md#live-snapshots)) have `live: true` and
+  `paused_ms`, how long the workload was paused for the export (0 when the
+  pause failed and the snapshot was skipped), and `sync_ms`, how long the
+  blobs took to reach the disk once it was resumed. Completion follows the existing snapshot
   semantics: optional output/artifact collection failures need not fail the
   snapshot. A failed or cancelled state-volume export never completes it.
 - `snapshot.volume.started`, then `snapshot.volume.completed` or
@@ -307,6 +311,8 @@ under a timeout. `luxd check-config` is an alias of `validate`.
 | `LUX_PRICING_ENDPOINT` | AWS | Overrides the Pricing API endpoint (tests). |
 | `LUX_MARKET_EVERY` | `1h` | How often each candidate instance type's spot and on-demand prices and spot placement score are sampled for every zone of each `ec2` pool ([Market data](telemetry.md#market-data)); `0s` turns it off. One luxd samples: the provisioner lease's holder. |
 | `LUX_MARKET_CANDIDATES` | — | Instance types sampled for every `ec2` pool besides its template's `instanceType` and `fallbackInstanceTypes`; comma-separated (`market.candidates`, a list, in the file). Each (region, type) pair is one of EC2's daily spot placement score configurations, of which an account gets about 10 ([the quota](telemetry.md#market-data)). A name that is not `family.size` is refused at startup. |
+| `LUX_LIVE_SNAPSHOT_EVERY` | `15m` | How often a running placement's state volumes are snapshotted and uploaded ([live snapshots](concepts.md#live-snapshots)), so a Run whose host is lost before its exit snapshot is uploaded (a spot reclaim) resumes from the newest one; an agent's turn end also takes one, at most every third of it. The workload is paused for each export, and each is a full export and upload of the state volumes, so keep it in minutes; `0s` turns them off (`snapshots.live_every`). |
+| `LUX_LIVE_SNAPSHOT_HOSTS` | `spot` | Which placements take live snapshots: `spot` (on spot hosts) or `all` (`snapshots.live_hosts`). |
 | `LUX_DEBUG` | — | Debug logging. |
 | `LUX_CONSOLE_AUTH` | `key` | How the console signs people in: `key` or `cloudflare-access` ([Operators](operators.md#signing-in)). |
 | `LUX_CF_ACCESS_TEAM`, `LUX_CF_ACCESS_AUD` | — | For `cloudflare-access`: the Access team (`acme` or `acme.cloudflareaccess.com`) and the application's AUD tag. |
@@ -1231,7 +1237,8 @@ runner reads as `--ec2-imds`; IMDSv2 must be reachable). On the notice:
 1. The runner tells luxd, which drains the host: nothing new is placed on
    it, and each of its Runs is asked to stop with reason `preempt`.
 2. Stops from then on get a grace of at most half the time left, so the
-   Run has time to snapshot its state volumes and upload them.
+   Run has time to snapshot its state volumes and upload them. A live
+   snapshot under way is abandoned: the exit snapshot is newer.
 3. Each preempted Run is resumed automatically from that snapshot, on
    another host. If the pool has none free it launches one. An agent picks
    its session back up, as after any resume. Its spec's `resumePolicy`
@@ -1241,9 +1248,21 @@ runner reads as `--ec2-imds`; IMDSv2 must be reachable). On the notice:
    `preempt: not resumed (resumePolicy never)`.
 
 A Run whose stop or upload cannot finish in time (a very large state
-volume) is lost when the instance goes. It is resumable from its previous
-snapshot. Keep state volumes small on spot pools, or use on-demand for
-Runs that cannot afford it (`placement.pool`).
+volume) still moves when the instance goes: an `auto` Run resumes from its
+newest uploaded **live snapshot**, taken while it ran on the spot host
+([live snapshots](concepts.md#live-snapshots)), so at most
+`snapshots.live_every` of its work is lost (15 minutes by default; an
+agent's turn end also takes one). The workload is paused while each live
+snapshot exports, for as long as the export takes: it grows with the
+state volumes, and an agent mid-turn may lose its model provider's stream
+if it is long. State volumes too large to export in 5 minutes are not
+exported live. An agent whose transcript that snapshot
+does not hold starts a new session told to pick the work up from the
+repositories. Without any uploaded snapshot it starts from empty volumes
+(and its repositories' latest git checkpoints). Live snapshots cost S3
+storage and requests: about one full copy of each spot Run's state
+volumes, replaced every interval. Set `snapshots.live_every = "0s"` to turn
+them off, or `live_hosts = "all"` to take them on every host.
 
 ### Non-preemptible pools
 
