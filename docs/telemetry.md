@@ -572,6 +572,7 @@ agent is reported too and a kill inside a nested container is not.
 Delivery is at least once: a runner that crashes after luxd recorded a
 count, before it saved the ack, sends the same (epoch, `count`) once
 more, so dedup on that pair ([out of memory](podman.md#out-of-memory)).
+It may arrive after the Run's exit status.
 
 Stored bytes are what lux keeps in S3 for the tenant (every tenant for
 `''`) at the sample's instant: the sum of `blobs.size` over blobs whose
