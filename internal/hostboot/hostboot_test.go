@@ -287,6 +287,64 @@ func TestFetchScriptsSubuidAppendIsIdempotent(t *testing.T) {
 	}
 }
 
+// Podman 6 resolves --userns=auto's range through libsubid, which returns
+// nothing for a name that is not a passwd user: with only the /etc/subuid
+// line every nested-container Run failed "no subuid ranges found for user
+// containers" (Fedora CoreOS 45, 2026-12-18). FetchBinariesScript must
+// create the user, and only when it is absent. The real line runs against
+// stub getent/useradd on PATH.
+func TestFetchScriptCreatesContainersUserOnce(t *testing.T) {
+	var line string
+	for _, l := range strings.Split(FetchBinariesScript, "\n") {
+		if strings.Contains(l, "useradd") {
+			if line != "" {
+				t.Fatalf("FetchBinariesScript: more than one useradd line")
+			}
+			line = l
+		}
+	}
+	if line == "" {
+		t.Fatal("FetchBinariesScript does not create the containers user (libsubid needs it)")
+	}
+	if !strings.Contains(line, "getent passwd containers") || !strings.Contains(line, "--system") || !strings.HasSuffix(strings.TrimSpace(line), " containers") {
+		t.Fatalf("useradd line %q: want a guarded system user named containers", line)
+	}
+
+	dir := t.TempDir()
+	log := filepath.Join(dir, "useradd.log")
+	stub := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/bash\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stub("useradd", `echo "$@" >> `+log)
+	run := func(userExists bool) {
+		t.Helper()
+		if userExists {
+			stub("getent", "echo containers:x:990:990::/:/sbin/nologin")
+		} else {
+			stub("getent", "exit 2")
+		}
+		cmd := exec.Command("bash", "-c", line)
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("running the useradd line: %v\n%s", err, out)
+		}
+	}
+	run(false)
+	run(true)
+
+	got, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := strings.Split(strings.TrimRight(string(got), "\n"), "\n")
+	if len(calls) != 1 || !strings.HasSuffix(calls[0], " containers") {
+		t.Errorf("useradd calls %q: want exactly one, for containers, and none once the user exists", calls)
+	}
+}
+
 // A value with a shell metacharacter is quoted, not interpolated raw: a
 // host token or URL is never trusted to be shell-safe as given. Runs the
 // env-export prefix Script produces under bash and prints the token

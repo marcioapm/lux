@@ -154,6 +154,9 @@ set -uo pipefail
 
 install_dir="` + InstallDir + `"
 
+# Podman 6 reads the range through libsubid, which finds nothing unless
+# "containers" is also a real user (Podman 5 read /etc/subuid directly).
+getent passwd containers >/dev/null || useradd --system --no-create-home --shell /sbin/nologin containers
 grep -q '^containers:' /etc/subuid 2>/dev/null || echo '` + SubuidRange + `' >> /etc/subuid
 grep -q '^containers:' /etc/subgid 2>/dev/null || echo '` + SubuidRange + `' >> /etc/subgid
 
