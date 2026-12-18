@@ -291,81 +291,58 @@ func TestFetchScriptsSubuidAppendIsIdempotent(t *testing.T) {
 // nothing for a name that is not a passwd user: with only the /etc/subuid
 // line every nested-container Run failed "no subuid ranges found for user
 // containers" (Fedora CoreOS 45, 2026-12-18). FetchBinariesScript must
-// create the user, and only when it is absent. The real line runs against
+// create the user, and only when it is absent. Its real block runs against
 // stub getent/useradd on PATH.
 func TestFetchScriptCreatesContainersUserOnce(t *testing.T) {
-	// Run the script's own block: from its "getent passwd containers" check
-	// to the matching fi (or the end of that line when it is a one-liner).
-	start := strings.Index(FetchBinariesScript, "getent passwd containers")
-	if start < 0 || !strings.Contains(FetchBinariesScript, "useradd") {
-		t.Fatal("FetchBinariesScript does not create the containers user (libsubid needs it)")
+	const open = "if ! getent passwd containers"
+	_, after, ok := strings.Cut(FetchBinariesScript, open)
+	body, _, closed := strings.Cut(after, "\nfi\n")
+	if !ok || !closed || strings.Count(FetchBinariesScript, "useradd ") != 1 {
+		t.Fatal("FetchBinariesScript: want one useradd, in an \"" + open + "\" ... fi block")
 	}
-	start = strings.LastIndex(FetchBinariesScript[:start], "\n") + 1
-	rest := FetchBinariesScript[start:]
-	end := strings.Index(rest, "\n")
-	if strings.HasPrefix(rest, "if ") {
-		end = strings.Index(rest, "\nfi\n") + len("\nfi")
-	}
-	line := rest[:end]
-	if strings.Count(FetchBinariesScript, "useradd ") != 1 {
-		t.Fatal("FetchBinariesScript: want exactly one useradd command")
-	}
+	block := open + body + "\nfi"
 
 	dir := t.TempDir()
 	log := filepath.Join(dir, "useradd.log")
-	stub := func(name, body string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/bash\n"+body+"\n"), 0o755); err != nil {
+	// getent succeeds for passwd iff $USER_EXISTS, for group iff
+	// $GROUP_EXISTS; useradd logs its argv and exits $USERADD_RC.
+	for name, stub := range map[string]string{
+		"getent":  `case "$1" in passwd) [ -n "$USER_EXISTS" ];; group) [ -n "$GROUP_EXISTS" ];; esac`,
+		"useradd": `echo "$@" >> ` + log + `; exit ${USERADD_RC:-0}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/bash\n"+stub+"\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// getent stub: "passwd containers" exists iff $USER_EXISTS; "group
-	// containers" exists iff $GROUP_EXISTS. useradd logs its argv and exits
-	// $USERADD_RC.
-	stub("getent", `case "$1" in passwd) [ -n "$USER_EXISTS" ];; group) [ -n "$GROUP_EXISTS" ];; *) exit 2;; esac`)
-	stub("useradd", `echo "$@" >> `+log+`; exit ${USERADD_RC:-0}`)
-	run := func(env ...string) string {
+	// run executes the block with env and returns its output and the
+	// useradd calls it made, one per line.
+	run := func(env ...string) (out, calls string) {
 		t.Helper()
-		cmd := exec.Command("bash", "-c", line)
-		cmd.Env = append(append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH")), env...)
-		out, err := cmd.CombinedOutput()
+		cmd := exec.Command("bash", "-c", block)
+		cmd.Env = append(os.Environ(), append(env, "PATH="+dir+":"+os.Getenv("PATH"))...)
+		b, err := cmd.CombinedOutput()
 		if err != nil {
-			t.Fatalf("running the useradd command: %v\n%s", err, out)
+			t.Fatalf("running the block: %v\n%s", err, b)
 		}
-		return string(out)
-	}
-	calls := func() []string {
-		t.Helper()
-		got, err := os.ReadFile(log)
-		if err != nil {
-			return nil
-		}
+		got, _ := os.ReadFile(log)
 		os.Remove(log)
-		return strings.Split(strings.TrimRight(string(got), "\n"), "\n")
+		return string(b), string(got)
 	}
 
-	// Absent: exactly one system user named containers, no --gid.
-	run()
-	c := calls()
-	if len(c) != 1 || !strings.HasSuffix(c[0], " containers") || !strings.Contains(c[0], "--system") || strings.Contains(c[0], "--gid") {
+	if _, c := run(); strings.Count(c, "\n") != 1 || !strings.Contains(c, "--system") || strings.Contains(c, "--gid") || !strings.HasSuffix(c, " containers\n") {
 		t.Errorf("user absent: useradd calls %q, want one --system call for containers without --gid", c)
 	}
-	// Present: no call (restarts are idempotent).
-	run("USER_EXISTS=1")
-	if c := calls(); c != nil {
-		t.Errorf("user present: useradd called %q, want no call", c)
+	if _, c := run("USER_EXISTS=1"); c != "" {
+		t.Errorf("user present: useradd calls %q, want none", c)
 	}
-	// A containers group but no user: reuse the group (plain useradd
-	// refuses "group containers exists").
-	run("GROUP_EXISTS=1")
-	if c := calls(); len(c) != 1 || !strings.Contains(c[0], "--gid containers") {
+	// Plain useradd refuses "group containers exists", so reuse it.
+	if _, c := run("GROUP_EXISTS=1"); strings.Count(c, "\n") != 1 || !strings.Contains(c, "--gid containers") {
 		t.Errorf("group present: useradd calls %q, want one with --gid containers", c)
 	}
-	// useradd fails: the script keeps going (exit 0) but says why, prefixed.
-	if out := run("USERADD_RC=9"); !strings.Contains(out, "lux: could not create user containers") {
+	// A failed useradd still exits 0 (run checks), but says why.
+	if out, _ := run("USERADD_RC=9"); !strings.Contains(out, "lux: could not create user containers") {
 		t.Errorf("useradd failure: output %q, want a lux: warning", out)
 	}
-	calls()
 }
 
 // A value with a shell metacharacter is quoted, not interpolated raw: a

@@ -144,11 +144,10 @@ const FetchBinariesPath = InstallDir + "/lux-fetch-binaries.sh"
 // FetchBinariesScript is lux-runner.service's ExecStartPre. It creates
 // the "containers" system user and appends its subuid/subgid range if
 // absent (the one place both formats do it: Ignition has no "append if
-// absent"), then downloads only the binaries
-// whose sha256 differs from luxd's manifest, verifies them against it
-// and X-Lux-Sha256, and installs the pair together. On any failure it
-// keeps previously verified binaries (exit 0) rather than leave the unit
-// dead.
+// absent"), then downloads only the binaries whose sha256 differs from
+// luxd's manifest, verifies them against it and X-Lux-Sha256, and
+// installs the pair together. On any failure it keeps previously
+// verified binaries (exit 0) rather than leave the unit dead.
 const FetchBinariesScript = `#!/bin/bash
 [ -n "${BASH_VERSION:-}" ] || { echo "lux: fetch-binaries.sh needs bash, not sh" >&2; exit 1; }
 set -uo pipefail
