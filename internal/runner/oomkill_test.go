@@ -145,6 +145,46 @@ func TestOOMKillReportIsRetriedUntilAcked(t *testing.T) {
 	}
 }
 
+// A stale nack ends delivery: the counts still pending are dropped, not
+// retried, and the placement can start a delivery again.
+func TestOOMKillDeliveryStopsOnStaleNack(t *testing.T) {
+	f := newFinishFixture(t)
+	if err := f.p.saveState(); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.holdObservation = proto.EvMemoryOOMKill
+	f.mu.Unlock()
+	appendEvent(t, f, proto.EvMemoryOOMKill, map[string]any{"count": 2})
+	tailToEnd(f)
+	f.waitHeld(t)
+	// Queued behind the held report.
+	appendEvent(t, f, proto.EvMemoryOOMKill, map[string]any{"count": 3})
+	tailToEnd(f)
+	f.p.mu.Lock()
+	pending := len(f.p.oomPending)
+	f.p.mu.Unlock()
+	if pending != 1 {
+		t.Fatalf("%d pending behind the held report, want 1", pending)
+	}
+	f.nackHeld()
+	waitFor(t, "delivery to end", func() bool {
+		f.p.mu.Lock()
+		defer f.p.mu.Unlock()
+		return !f.p.oomSending && len(f.p.oomPending) == 0
+	})
+	time.Sleep(50 * time.Millisecond)
+	f.mu.Lock()
+	held := len(f.held)
+	f.mu.Unlock()
+	if evs, _ := f.oomKillReports(); len(evs) != 0 || held != 0 {
+		t.Fatalf("after the stale nack: reports %+v, %d held", evs, held)
+	}
+	if n := f.oomKillsSaved(t); n != 0 {
+		t.Fatalf("saved %d", n)
+	}
+}
+
 // A new placement of the Run counts its kills from zero: what an earlier
 // epoch reported does not hold back the new epoch's count 1.
 func TestOOMKillCountIsPerPlacement(t *testing.T) {
