@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import time
 
+import pytest
+
 from conftest import harnesses
 from env import wait_until
 
@@ -303,11 +305,11 @@ def test_interrupt_carries_an_unread_steer(lux, runners, hosts, harness):
     running = next(c for c in _tool_calls(lux.records(run_id, "--events")) if c["id"] == first["id"])
     _skip_if_backgrounded(running)
     assert running["done"] is None, f"the tool was not running when the interrupt was sent: {running}"
-    if any(r["step"] == "consumed" for r in _input_records(lux, run_id, "carry-1")):
+    if harness.real and harness.caps.steer_read_during_tool and any(
+            r["step"] == "consumed" for r in _input_records(lux, run_id, "carry-1")):
         # Codex 0.163 on reads a steer while the tool runs (caps
         # steer_read_during_tool): a read steer is in the conversation and
         # is never sent again, so there is nothing unread to carry.
-        import pytest
         pytest.skip("skipped: the agent read the steer before the interrupt (steer_read_during_tool)")
     # What POST input {"interrupt": true} with no text does (dude's
     # "Interrupt now").
