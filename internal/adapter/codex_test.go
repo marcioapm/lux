@@ -589,6 +589,12 @@ func TestCodexApprovalAnswers(t *testing.T) {
 			`{"result":{"decision":"approved"}}`},
 		{"item/permissions/requestApproval", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"p1","cwd":"/w","startedAtMs":1,"permissions":{"network":{"enabled":true}}}`,
 			`{"result":{"permissions":{"network":{"enabled":true}},"scope":"turn"}}`},
+		// No permissions asked (missing or null): an empty grant, which
+		// the schema's GrantedPermissionProfile allows.
+		{"item/permissions/requestApproval", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"p2","cwd":"/w","startedAtMs":1}`,
+			`{"result":{"permissions":{},"scope":"turn"}}`},
+		{"item/permissions/requestApproval", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"p3","cwd":"/w","startedAtMs":1,"permissions":null}`,
+			`{"result":{"permissions":{},"scope":"turn"}}`},
 		{"item/tool/requestUserInput", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"q1","questions":[]}`,
 			`{"error":{"code":-32601,"message":"lux runs unattended and cannot answer item/tool/requestUserInput"}}`},
 	}
