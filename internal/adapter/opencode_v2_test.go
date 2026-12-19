@@ -62,6 +62,16 @@ func (s *v2Sink) Event(typ string, v any) {
 	s.inputSink.Event(typ, v)
 }
 
+// Compacted also keeps the compaction among the events, as
+// "lux.compacted", in order.
+func (s *v2Sink) Compacted(c proto.Compaction) {
+	b, _ := json.Marshal(c)
+	s.evMu.Lock()
+	s.events = append(s.events, "lux.compacted "+string(b))
+	s.evMu.Unlock()
+	s.inputSink.Compacted(c)
+}
+
 // eventsOf are the data of the events of type typ.
 func (s *v2Sink) eventsOf(typ string) []string {
 	s.evMu.Lock()
@@ -329,6 +339,15 @@ func TestOpenCode2CompactionSummary(t *testing.T) {
 	c := r.sink.compactions()
 	if len(c) != 1 || !strings.Contains(c[0], `"sessionId":"`+r.session()+`"`) || !strings.Contains(c[0], "PERIWINKLE") {
 		t.Fatalf("compactions %q", c)
+	}
+	// lux.compacted comes right after the relayed update that completes
+	// the compaction, as docs/adapters.md says.
+	r.sink.evMu.Lock()
+	ev := slices.Clone(r.sink.events)
+	r.sink.evMu.Unlock()
+	i := slices.IndexFunc(ev, func(e string) bool { return strings.HasPrefix(e, "lux.compacted ") })
+	if i < 1 || !strings.HasPrefix(ev[i-1], "acp.compaction_update ") || !strings.Contains(ev[i-1], `"status":"completed"`) {
+		t.Fatalf("events %q", ev)
 	}
 	r.stop()
 }

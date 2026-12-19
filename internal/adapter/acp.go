@@ -1524,14 +1524,15 @@ func (a *ACP) handleNotification(m rpcMsg) {
 		streamEvent(a.sink, "acp."+u.Kind, p.SessionID+"\x00", p.Update, [][]string{{"content", "text"}}) {
 		return
 	}
-	if u.Kind == "compaction_update" && a.isV2() {
-		a.v2Compaction(p.SessionID, p.Update)
-	}
 	if u.Kind == "user_message_chunk" && u.Content.Type == "image" {
 		a.sink.Event("acp."+u.Kind, userImageMeta(p.Update))
 		return
 	}
 	a.sink.Event("acp."+u.Kind, json.RawMessage(p.Update))
+	// lux.compacted follows the relayed update that completes it.
+	if u.Kind == "compaction_update" && a.isV2() {
+		a.v2Compaction(p.SessionID, p.Update)
+	}
 }
 
 // userImageMeta is a user_message_chunk image block (session/load replays
