@@ -317,8 +317,11 @@ func (a *ACP) resolvable(name string) bool {
 // its answer to a file of its own under $TMPDIR (a pipe would wait for
 // anything the probe left holding it), and a watchdog kills a probe that
 // has not answered in versionProbeSecs: then the flags are kept too. The
-// watchdog is stopped (its sleep with it) and waited for before the exec;
-// without sleep there is no bound. sh then execs the agent: the same
+// watchdog is stopped and waited for before the exec; its sleep is killed
+// too, except that under dash a fork→exec race can leave it running until
+// it times out (harmless). Without sleep there is no bound. A stop inside
+// the probe window leaves the temp file behind: a later start with the
+// same pid then keeps the 1.x flags. sh then execs the agent: the same
 // process, user, environment and cgroup. The adapter learns which it got
 // from initialize (agentInfo.version).
 func versionSwitch(argv []string, port int) []string {
