@@ -285,9 +285,17 @@ func TestOpenCode2SteerInjectedAfterTheResultIsRead(t *testing.T) {
 // A steering request OpenCode fails: the input is not lost, it starts the
 // next turn, and a warning says why.
 func TestOpenCode2SteerRefusedGoesToTheNextTurn(t *testing.T) {
-	a, w, sink, prompt := v2Started(t)
+	a := NewOpenCode()
+	sink := &v2Sink{}
+	w := startWireSink(t, a, proto.ShimConfig{Prompt: "go", Workdir: "/workspace"}, sink)
+	id, _ := w.next("initialize")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + v2Init + `}`)
+	id, _ = w.next("session/new")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"ses_1"}}`)
+	prompt, _ := w.next("session/prompt")
+	sink.wait(t, "accepted prompt")
 	a.Deliver(proto.Input{RequestID: "s1", Text: "more"})
-	id, _ := w.next("_session/steering")
+	id, _ = w.next("_session/steering")
 	w.send(`{"jsonrpc":"2.0","id":` + id + `,"error":{"code":-32603,"message":"boom"}}`)
 	w.none()
 	v2End(w, prompt, "end_turn")
@@ -299,6 +307,9 @@ func TestOpenCode2SteerRefusedGoesToTheNextTurn(t *testing.T) {
 	sink.waitLast(t, "idle")
 	if l := sink.lines(); slices.ContainsFunc(l, func(x string) bool { return strings.HasPrefix(x, "failed") }) {
 		t.Fatalf("lines %q", l)
+	}
+	if warns := sink.eventsOf(proto.EvWarning); len(warns) != 1 || !strings.Contains(warns[0], "_session/steering") || !strings.Contains(warns[0], "boom") {
+		t.Fatalf("warnings %q", warns)
 	}
 	w.exit()
 }
