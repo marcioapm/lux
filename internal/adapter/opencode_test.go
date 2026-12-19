@@ -1483,9 +1483,15 @@ func TestOpenCodeCommandWithoutShellOrBinary(t *testing.T) {
 		}
 	}
 
+	// A name only the workload's PATH has, so the test process's PATH
+	// cannot stand in for it.
+	onPath := filepath.Join(filepath.Dir(cli), "opencode-lux-test")
+	if err := os.Rename(cli, onPath); err != nil {
+		t.Fatal(err)
+	}
 	a = NewOpenCode()
-	a.WorkloadEnv([]string{"PATH=/nonexistent:" + filepath.Dir(cli)})
-	if argv, _ := a.Command(proto.ShimConfig{Command: []string{"opencode", "acp"}}); argv[0] != "/bin/sh" || startedWith(t, append(argv[:len(argv)-2:len(argv)-2], cli, "acp")) != "args: acp" {
+	a.WorkloadEnv([]string{"PATH=/nonexistent:" + filepath.Dir(onPath)})
+	if argv, _ := a.Command(proto.ShimConfig{Command: []string{"opencode-lux-test", "acp"}}); argv[0] != "/bin/sh" || startedWith(t, append(argv[:len(argv)-2:len(argv)-2], onPath, "acp")) != "args: acp" {
 		t.Fatalf("on the workload's PATH: %q", argv)
 	}
 }
