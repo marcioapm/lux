@@ -182,6 +182,55 @@ func TestAgyInterruptCarriesAnUnreadSteer(t *testing.T) {
 	}
 }
 
+// A step's own tool call is not a new step: a steer sent while the step
+// thinks, then that step's tool call (as in
+// testdata/agy-1.6.1-steer-cancel.ndjson: thought chunks, then the
+// tool_call), then an interrupt while the tool runs. No step began after
+// the steer: agy keeps it unread, and lux sends it again.
+func TestAgyStepsOwnToolCallIsNotANewStep(t *testing.T) {
+	g, w, sink, first := agyStarted(t, proto.ShimConfig{Prompt: "sleep 20"})
+	w.send(agyChunk("agent_thought_chunk", "step-1", "I will run it"))
+	sink.waitEvent(t, "acp.agent_thought_chunk")
+	g.Deliver(proto.Input{RequestID: "think-1", Text: "remember MANGO"})
+	steer, _ := w.next("session/prompt")
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":` + first + `}`)
+	w.send(agyToolCall("tc1", "sleep 20"))
+	w.send(agyUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"tc1","status":"in_progress"}`))
+	sink.waitEvent(t, `"toolCallId":"tc1"`)
+	g.Deliver(proto.Input{RequestID: "int", Interrupt: true})
+	w.next("session/cancel")
+	w.send(agyUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"tc1","status":"failed"}`))
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"cancelled"},"id":` + steer + `}`)
+	again, p := w.next("session/prompt")
+	if !strings.Contains(string(p["prompt"]), "remember MANGO") {
+		t.Fatalf("sent again: %s", p["prompt"])
+	}
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":` + again + `}`)
+	sink.waitLast(t, "idle")
+	w.exit()
+}
+
+// After a step's tool call finished, the next step's tool call (streamed
+// with nothing before it) is a step: a steer sent while the first tool ran
+// may have been read by it, and is not sent again.
+func TestAgyToolCallAfterAFinishedToolIsANewStep(t *testing.T) {
+	g, w, sink, first := agyStarted(t, proto.ShimConfig{Prompt: "two tools"})
+	w.send(agyToolCall("tc1", "sleep 5"))
+	sink.waitEvent(t, `"toolCallId":"tc1"`)
+	g.Deliver(proto.Input{RequestID: "s1", Text: "also X"})
+	steer, _ := w.next("session/prompt")
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":` + first + `}`)
+	w.send(agyUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"tc1","status":"completed"}`))
+	w.send(agyToolCall("tc2", "echo X"))
+	sink.waitEvent(t, `"toolCallId":"tc2"`)
+	g.Deliver(proto.Input{RequestID: "int", Interrupt: true})
+	w.next("session/cancel")
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"cancelled"},"id":` + steer + `}`)
+	sink.waitLast(t, "idle")
+	w.none()
+	w.exit()
+}
+
 // A steer that comes after an interrupt's session/cancel and before agy
 // answers it cancelled does not join the turn agy is cancelling (agy would
 // start a turn for it, and lux would end both as one, end_turn): it waits

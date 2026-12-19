@@ -64,12 +64,14 @@ type ACP struct {
 	sent, endSeq int
 	agyWriteMu   sync.Mutex
 	// steps counts the model steps agy has shown begin in the running turn
-	// (a message or thought chunk with a step id not seen before, or a
-	// tool call), stepIDs the ids seen; joined are the steers sent into
-	// the turn, each with steps when it was sent (agyCarry).
-	steps   int
-	stepIDs map[string]bool
-	joined  []joinedSteer
+	// (agyStep), stepIDs the step ids seen, stepOpen whether the newest
+	// step is still open (no tool call of it has finished); joined are the
+	// steers sent into the turn, each with steps when it was sent
+	// (agyCarry).
+	steps    int
+	stepIDs  map[string]bool
+	stepOpen bool
+	joined   []joinedSteer
 	// cancelling: a session/cancel was sent to the running agy turn; until
 	// the next turn starts, input waits in the queue (behind an interrupt's
 	// own) rather than joining the turn agy is cancelling.
@@ -577,7 +579,7 @@ func (a *ACP) agySendOne() bool {
 	if start {
 		a.busy, a.inflight, a.turnEnd = true, 1, nil
 		a.sent, a.endSeq = 1, 0
-		a.steps, a.stepIDs, a.joined = 0, nil, nil
+		a.steps, a.stepIDs, a.joined, a.stepOpen = 0, nil, nil, false
 		a.cancelling = false
 	} else {
 		a.inflight++
@@ -1640,29 +1642,36 @@ type joinedSteer struct {
 
 // agyStep counts a model step beginning, from a session/update of the
 // running turn: a message or thought chunk under a step id not seen in the
-// turn, or a tool call (which a step makes). Under a.mu.
+// turn, or a tool call while no step is open (a step that streamed nothing
+// before it). A step is open from its beginning until one of its tool calls
+// completes or fails (agy runs the tool, then begins the next step); its own
+// tool calls are not new steps. Under a.mu.
 func (a *ACP) agyStep(update json.RawMessage) {
 	var u struct {
-		Kind       string `json:"sessionUpdate"`
-		MessageID  string `json:"messageId"`
-		ToolCallID string `json:"toolCallId"`
+		Kind      string `json:"sessionUpdate"`
+		MessageID string `json:"messageId"`
+		Status    string `json:"status"`
 	}
 	_ = json.Unmarshal(update, &u)
-	id := ""
 	switch u.Kind {
 	case "agent_message_chunk", "agent_thought_chunk":
-		id = "m:" + u.MessageID
+		if a.stepIDs == nil {
+			a.stepIDs = map[string]bool{}
+		}
+		if !a.stepIDs[u.MessageID] {
+			a.stepIDs[u.MessageID] = true
+			a.steps++
+			a.stepOpen = true
+		}
 	case "tool_call":
-		id = "t:" + u.ToolCallID
-	default:
-		return
-	}
-	if a.stepIDs == nil {
-		a.stepIDs = map[string]bool{}
-	}
-	if !a.stepIDs[id] {
-		a.stepIDs[id] = true
-		a.steps++
+		if !a.stepOpen {
+			a.steps++
+			a.stepOpen = true
+		}
+	case "tool_call_update":
+		if u.Status == "completed" || u.Status == "failed" {
+			a.stepOpen = false
+		}
 	}
 }
 
