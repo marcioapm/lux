@@ -799,7 +799,7 @@ func TestACPDeliverDoesNotBlockOnAFullStdin(t *testing.T) {
 	}
 }
 
-// gateSink blocks the first busy activity (a turn starting: drain has
+// gateSink blocks the first busy activity (a turn starting: agySendOne has
 // numbered the turn's prompt and not yet written it) until gate closes.
 type gateSink struct {
 	agySink

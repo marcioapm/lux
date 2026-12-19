@@ -173,9 +173,7 @@ HARNESSES = [
         fake_command=["lux-fake", "acp", "--agy"],
         real_command=lambda: ["agy", "acp"],
         # Gateway auth, never a Google sign-in: the key is an env secret
-        # (agy sends it as a Bearer token), the rest plain env. The first
-        # model listed is the session's; agy summarises long sessions with
-        # gemini-3.1-flash-lite, so that one is always listed.
+        # (agy sends it as a Bearer token), the rest plain env (_agy_models).
         real_secrets=lambda: [{"name": "AGY_LLM_GATEWAY_API_KEY", "value": _env("LUX_TEST_AGY_GATEWAY_API_KEY")}],
         real_env=lambda: {
             "AGY_LLM_GATEWAY_URL": _env("LUX_TEST_AGY_GATEWAY_URL"),

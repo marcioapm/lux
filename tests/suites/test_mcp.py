@@ -73,11 +73,8 @@ def test_agent_calls_an_mcp_server(env, lux, runners, hosts, fake_image, mcp_ser
     """The agent reaches the server through the adapter's delivery (ACP
     session/new, Claude's --mcp-config, Codex's -c overrides, agy's plugin
     mcp_config.json), with the header from the secret; the call shows as
-    the protocol's tool events, and the token appears nowhere. For agy, its
-    plugin file is placed as a link to the secrets tmpfs, so the token is
-    not on its state volume (the shim's placement; that lux sends no
-    servers in session/new, which agy would keep in its conversation, is
-    TestAgyMCPServersGoInAFileNotSessionNew's)."""
+    the protocol's tool events, and the token appears nowhere (for agy, not
+    on its state volume either)."""
     runners.start(hosts[0])
     before = len(mcp_server.calls())
     run_id = lux.submit(mcp_spec(fake_image, mcp_server, "mcp-call tools echo hello", adapter))
