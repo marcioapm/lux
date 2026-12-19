@@ -182,6 +182,56 @@ func TestAgyInterruptCarriesAnUnreadSteer(t *testing.T) {
 	}
 }
 
+// A steer that comes after an interrupt's session/cancel and before agy
+// answers it cancelled does not join the turn agy is cancelling (agy would
+// start a turn for it, and lux would end both as one, end_turn): it waits
+// behind the interrupt's input. The turn ends cancelled, and the next
+// starts with the interrupt's input, then the steer.
+func TestAgySteerAfterAnInterruptWaitsForTheNextTurn(t *testing.T) {
+	for _, how := range []string{"deliver", "interrupt"} {
+		t.Run(how, func(t *testing.T) {
+			g, w, sink, first := agyStarted(t, proto.ShimConfig{Prompt: "sleep 20"})
+			w.send(agyToolCall("tc1", "sleep 20"))
+			sink.waitEvent(t, `"toolCallId":"tc1"`)
+			if how == "deliver" {
+				g.Deliver(proto.Input{RequestID: "int", Text: "do INTERRUPT", Interrupt: true})
+			} else {
+				if err := g.Interrupt(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w.next("session/cancel")
+			g.Deliver(proto.Input{RequestID: "late", Text: "then LATE"})
+			w.none()
+			w.send(`{"jsonrpc":"2.0","result":{"stopReason":"cancelled"},"id":` + first + `}`)
+			next, p := w.next("session/prompt")
+			want := "then LATE"
+			if how == "deliver" {
+				want = "do INTERRUPT"
+			}
+			if !strings.Contains(string(p["prompt"]), want) {
+				t.Fatalf("next turn's prompt %s, want %q", p["prompt"], want)
+			}
+			if ends := sink.turnEnds(); len(ends) != 1 || ends[0] != `{"stopReason":"cancelled"}` {
+				t.Fatalf("turn ends %q", ends)
+			}
+			last := next
+			if how == "deliver" {
+				// The steer joins the interrupt's turn.
+				id, p := w.next("session/prompt")
+				if !strings.Contains(string(p["prompt"]), "then LATE") {
+					t.Fatalf("steer %s", p["prompt"])
+				}
+				w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":` + next + `}`)
+				last = id
+			}
+			w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":` + last + `}`)
+			sink.waitLast(t, "idle")
+			w.exit()
+		})
+	}
+}
+
 // A steer a model step may have read (one began after it was sent) is not
 // sent again after an interrupt: agy has no receipt, and sending it twice
 // would run it twice.

@@ -69,6 +69,10 @@ type ACP struct {
 	steps   int
 	stepIDs map[string]bool
 	joined  []joinedSteer
+	// cancelling: a session/cancel was sent to the running agy turn; until
+	// the next turn starts, input waits in the queue (behind an interrupt's
+	// own) rather than joining the turn agy is cancelling.
+	cancelling bool
 
 	// OpenCode only. bus: OpenCode's server, followed for activity; lux
 	// steers through it and reads receipts from it only when lux built the
@@ -499,6 +503,7 @@ func (a *ACP) drain() {
 	a.busy, a.inflight, a.turnEnd = true, 1, nil
 	a.sent, a.endSeq = 1, 0
 	a.steps, a.stepIDs, a.joined = 0, nil, nil
+	a.cancelling = false
 	session := a.session
 	a.mu.Unlock()
 
@@ -1086,7 +1091,8 @@ func (a *ACP) steerACP(session string, in proto.Input) {
 	a.mu.Lock()
 	// agy: with no prompt of the turn in flight, the turn is ending (its
 	// end not yet reported): the input starts the next one.
-	ending := a.agy && a.inflight == 0
+	// Nor while agy cancels the turn: it would start a turn of its own.
+	ending := a.agy && (a.inflight == 0 || a.cancelling)
 	if !a.busy || a.busTurn || a.stopped || unreadHTTP || ending {
 		a.mu.Unlock()
 		a.sendMu.Unlock()
@@ -1483,7 +1489,8 @@ func (a *ACP) Deliver(in proto.Input) {
 	a.mu.Lock()
 	steerHTTPPath := a.opencode && a.busy && !a.busTurn && !a.stopped && !a.closed && !in.Interrupt && in.HasContent()
 	// agy joins a second session/prompt to the running turn.
-	steerJoin := a.agy && a.busy && !a.stopped && !a.closed && !in.Interrupt && in.HasContent()
+	// Not while agy cancels it: the input waits behind the interrupt's.
+	steerJoin := a.agy && a.busy && !a.cancelling && !a.stopped && !a.closed && !in.Interrupt && in.HasContent()
 	// An input bound for session/prompt is refused before anything is
 	// queued or cancelled: an interrupt carrying images the agent cannot
 	// take must not end the running turn. (A steer to OpenCode may still go
@@ -1509,6 +1516,7 @@ func (a *ACP) Deliver(in proto.Input) {
 		}
 		session := a.session
 		a.cancelGen++
+		a.cancelling = a.agy
 		a.mu.Unlock()
 		err := a.rpc.notify("session/cancel", map[string]any{"sessionId": session})
 		if !in.HasContent() {
@@ -1562,6 +1570,7 @@ func (a *ACP) Interrupt() error {
 	session, busy := a.session, a.busy
 	if busy {
 		a.cancelGen++
+		a.cancelling = a.agy
 	}
 	a.mu.Unlock()
 	if !busy {
