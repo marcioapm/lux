@@ -266,9 +266,10 @@ def test_mid_turn_steering(lux, runners, hosts, harness):
     if harness.caps.steer_joins_turn:
         # Read at the next step: after the running tool, before the next
         # (a real agent with steer_read_during_tool may run the steer's tool
-        # while the first still runs: only that it ran in this turn holds).
+        # while the first still runs, but still before SECOND, which the
+        # prompt makes a separate, later tool call).
         if harness.real and harness.caps.steer_read_during_tool:
-            assert first["start"] < steer_call["start"], calls
+            assert first["start"] < steer_call["start"] < second["start"], calls
         else:
             assert first["done"] < steer_call["start"] < second["start"], calls
         assert len(turn_ends) == 1, turn_ends
