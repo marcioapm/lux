@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1452,6 +1453,55 @@ func TestOpenCodeCommand(t *testing.T) {
 	}
 	if argv, _ := NewACP().Command(proto.ShimConfig{Command: []string{"opencode", "acp"}}); len(argv) != 2 {
 		t.Fatalf("generic acp %q", argv)
+	}
+}
+
+// A CLI whose --version hangs is started as 1.x (with --port) once the
+// probe's bound passes, and one that answers at once without waiting for
+// it; either way no process of the probe outlives the agent's start.
+func TestOpenCodeCommandVersionProbeBounded(t *testing.T) {
+	old := versionProbeSecs
+	versionProbeSecs = 2
+	t.Cleanup(func() { versionProbeSecs = old })
+	hang := filepath.Join(t.TempDir(), "opencode")
+	if err := os.WriteFile(hang, []byte("#!/bin/sh\nfor a; do [ \"$a\" = --version ] && exec sleep 300; done\necho \"args: $*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		bin, want string
+		min, max  time.Duration
+	}{
+		{hang, "args: acp --port P --hostname 127.0.0.1", 2 * time.Second, 8 * time.Second},
+		{fakeCLI(t, "1.18.27"), "args: acp --port P --hostname 127.0.0.1", 0, time.Second},
+		{fakeCLI(t, "opencode v2.6.4"), "args: acp", 0, time.Second},
+	} {
+		a := NewOpenCode()
+		argv, _ := a.Command(proto.ShimConfig{Command: []string{c.bin, "acp"}, Workdir: "/w"})
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		start := time.Now()
+		done := make(chan struct{})
+		var out []byte
+		var err error
+		go func() { out, err = cmd.Output(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			t.Fatalf("%s: not started", c.bin)
+		}
+		took := time.Since(start)
+		got := strings.Replace(strings.TrimSpace(string(out)), strconv.Itoa(a.bus.port), "P", 1)
+		if err != nil || got != c.want || took < c.min || took > c.max {
+			t.Fatalf("%s: started with %q (%v) after %v, want %q in [%v, %v]", c.bin, got, err, took, c.want, c.min, c.max)
+		}
+		// The agent has exited: nothing of its process group may be left
+		// (the probe, the watchdog, its sleep).
+		time.Sleep(100 * time.Millisecond)
+		if err := syscall.Kill(-cmd.Process.Pid, 0); err == nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			t.Fatalf("%s: a process of the probe outlived the start", c.bin)
+		}
 	}
 }
 

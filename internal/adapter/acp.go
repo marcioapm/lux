@@ -251,14 +251,28 @@ func (a *ACP) Command(cfg proto.ShimConfig) ([]string, error) {
 // its HTTP API from `acp` with them; 2.x refuses them (`Unrecognized flag:
 // --port in command opencode acp`, exit 1) and always runs a private
 // server of its own. 1.x prints "1.19.6", 2.x "opencode v2.6.4"; anything
-// else (no answer, no number) keeps the flags, as before. sh then execs
-// the agent: the same process, user, environment and cgroup. The adapter
-// learns which it got from initialize (agentInfo.version).
+// else (no answer, no number) keeps the flags, as before. The probe writes
+// its answer to a file of its own under $TMPDIR (a pipe would wait for
+// anything the probe left holding it), and a watchdog kills a probe that
+// has not answered in versionProbeSecs: then the flags are kept too. The
+// watchdog is stopped (its sleep with it) and waited for before the exec;
+// without sleep there is no bound. sh then execs the agent: the same
+// process, user, environment and cgroup. The adapter learns which it got
+// from initialize (agentInfo.version).
 func versionSwitch(argv []string, port int) []string {
-	script := `v=$("$@" --version 2>/dev/null </dev/null); v=${v#opencode }; v=${v#v}; ` +
+	script := `v= f=${TMPDIR:-/tmp}/lux-opencode-version.$$; ` +
+		`if (umask 077; set -C; : >"$f") 2>/dev/null; then ` +
+		`"$@" --version >"$f" 2>/dev/null </dev/null & p=$!; ` +
+		`(trap 'kill $! 2>/dev/null; exit 0' TERM; sleep ` + strconv.Itoa(versionProbeSecs) + ` & wait $! && kill -9 $p 2>/dev/null) >/dev/null 2>&1 </dev/null & w=$!; ` +
+		`wait $p 2>/dev/null; kill $w 2>/dev/null; wait $w 2>/dev/null; ` +
+		`read -r v <"$f"; rm -f "$f"; fi; ` +
+		`v=${v#opencode }; v=${v#v}; ` +
 		`case ${v%%.*} in ""|*[!0-9]*|0|1) exec "$@" --port ` + strconv.Itoa(port) + ` --hostname 127.0.0.1 ;; esac; exec "$@"`
 	return append([]string{"/bin/sh", "-c", script, "opencode"}, argv...)
 }
+
+// versionProbeSecs bounds `<argv> --version` (versionSwitch).
+var versionProbeSecs = 10
 
 // ownPort is the value of a command's last --port N or --port=N argument,
 // if it is a TCP port. A last --port with no value or a bad one is no port:
