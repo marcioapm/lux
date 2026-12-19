@@ -1456,6 +1456,40 @@ func TestOpenCodeCommand(t *testing.T) {
 	}
 }
 
+// A command lux builds runs as 1.x was, with its server flags and no
+// version switch, when there is no /bin/sh to run the switch, or when the
+// shim cannot find the CLI (its start fails, naming it); a CLI found on
+// the workload's PATH gets the switch.
+func TestOpenCodeCommandWithoutShellOrBinary(t *testing.T) {
+	old := binSh
+	t.Cleanup(func() { binSh = old })
+	flags := func(a *ACP, cli string) []string {
+		return []string{cli, "acp", "--port", strconv.Itoa(a.bus.port), "--hostname", "127.0.0.1"}
+	}
+	cli := fakeCLI(t, "opencode v2.6.4")
+
+	binSh = filepath.Join(t.TempDir(), "no-sh")
+	a := NewOpenCode()
+	if argv, _ := a.Command(proto.ShimConfig{Command: []string{cli, "acp"}}); !slices.Equal(argv, flags(a, cli)) {
+		t.Fatalf("no /bin/sh: %q", argv)
+	}
+	binSh = old
+
+	for _, name := range []string{"opencode-lux-test-missing", "/nonexistent/opencode"} {
+		a := NewOpenCode()
+		a.WorkloadEnv([]string{"PATH=" + t.TempDir()})
+		if argv, _ := a.Command(proto.ShimConfig{Command: []string{name, "acp"}}); !slices.Equal(argv, flags(a, name)) {
+			t.Fatalf("%s missing: %q", name, argv)
+		}
+	}
+
+	a = NewOpenCode()
+	a.WorkloadEnv([]string{"PATH=/nonexistent:" + filepath.Dir(cli)})
+	if argv, _ := a.Command(proto.ShimConfig{Command: []string{"opencode", "acp"}}); argv[0] != "/bin/sh" || startedWith(t, append(argv[:len(argv)-2:len(argv)-2], cli, "acp")) != "args: acp" {
+		t.Fatalf("on the workload's PATH: %q", argv)
+	}
+}
+
 // A CLI whose --version hangs is started as 1.x (with --port) once the
 // probe's bound passes, and one that answers at once without waiting for
 // it; either way no process of the probe outlives the agent's start.

@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -62,6 +65,9 @@ type ACP struct {
 	opencode           bool
 	bus                *opencodeBus
 	ocUser, ocPassword string
+	// ocPaths: the workload environment's PATH values, in order
+	// (WorkloadEnv), which the shim resolves the command's argv[0] with.
+	ocPaths []string
 	// inflight: session/prompt calls of the running turn not yet
 	// resolved; the turn ends when it drops to 0. turnEnd is the
 	// turn-starting prompt's result, which acp.turn_end reports (joined
@@ -268,7 +274,37 @@ func (a *ACP) Command(cfg proto.ShimConfig) ([]string, error) {
 		return argv, nil
 	}
 	a.bus = newOpencodeBus(port, workdir(cfg))
+	// Without a shell to ask the CLI its version, or a CLI the shim cannot
+	// find (its start fails, naming it), it is run as 1.x was, as before.
+	if fi, err := os.Stat(binSh); err != nil || fi.IsDir() || !a.resolvable(argv[0]) {
+		return append(slices.Clone(argv), "--port", strconv.Itoa(port), "--hostname", "127.0.0.1"), nil
+	}
 	return versionSwitch(argv, port), nil
+}
+
+// binSh is the shell versionSwitch runs (a variable for tests).
+var binSh = "/bin/sh"
+
+// resolvable reports whether the shim finds an executable for name: a
+// path as it is, a bare name on the workload's PATH (ocPaths) or, as the
+// shim falls back to, its own.
+func (a *ACP) resolvable(name string) bool {
+	exe := func(p string) bool {
+		fi, err := os.Stat(p)
+		return err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0
+	}
+	if strings.Contains(name, "/") {
+		return exe(name)
+	}
+	for _, path := range a.ocPaths {
+		for _, dir := range filepath.SplitList(path) {
+			if exe(filepath.Join(dir, name)) {
+				return true
+			}
+		}
+	}
+	_, err := exec.LookPath(name)
+	return err == nil
 }
 
 // versionSwitch is argv run so that the workload process itself asks the
@@ -336,10 +372,12 @@ func (a *ACP) WorkloadEnv(env []string) {
 	if !a.opencode {
 		return
 	}
-	a.ocUser, a.ocPassword = ocDefaultUser, ""
+	a.ocUser, a.ocPassword, a.ocPaths = ocDefaultUser, "", nil
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
 		switch k {
+		case "PATH":
+			a.ocPaths = append(a.ocPaths, v)
 		case ocPasswordEnv:
 			a.ocPassword = v
 		case ocUsernameEnv:
