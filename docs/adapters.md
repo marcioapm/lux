@@ -436,7 +436,15 @@ Nobody is watching a Run, so permission requests are answered by policy:
 - **OpenCode subagents:** a child session's request, which OpenCode does
   not forward over ACP, is allowed once over OpenCode's server (see
   [OpenCode subagents](#opencode-subagents)).
-- **Codex:** approval requests are approved.
+- **Codex:** approval requests are approved, each in the shape its kind
+  takes: `item/commandExecution/requestApproval` and
+  `item/fileChange/requestApproval` with `accept` (Codex takes the legacy
+  `approved` there as a rejection), the legacy `execCommandApproval` and
+  `applyPatchApproval` with `approved`, `item/permissions/requestApproval`
+  by granting what was asked for the turn. A request nobody can answer
+  unattended (`item/tool/requestUserInput`, an MCP elicitation, …) gets a
+  JSON-RPC error. Run Codex with `approval_policy=never` (as the tests do)
+  and it asks nothing.
 - **Claude Code:** pass the permission mode in `command`, for example
   `["claude", "--permission-mode", "bypassPermissions"]`.
 

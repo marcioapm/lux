@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -567,4 +568,48 @@ func TestCodexResumeFallbackRolloutNotYetWritten(t *testing.T) {
 	if !log.has("warning thread/resume failed, starting a new thread: ") {
 		t.Fatalf("no resume warning: %q", log.lines())
 	}
+}
+
+// Codex's approval requests are answered with the decision each kind takes
+// (codex 0.155.1 and 0.179.0, generate-json-schema; by running on both, an
+// item/commandExecution/requestApproval answered "approved" is a rejection
+// and "accept" runs the command). A request lux cannot answer unattended
+// gets an error, never an answer of another request's shape.
+func TestCodexApprovalAnswers(t *testing.T) {
+	c, w, _ := cxHandshake(t, "", proto.ShimConfig{})
+	_ = c
+	cases := []struct{ method, params, want string }{
+		{"item/commandExecution/requestApproval", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"exec-1","command":"touch made.txt","availableDecisions":["accept","decline"]}`,
+			`{"result":{"decision":"accept"}}`},
+		{"item/fileChange/requestApproval", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"fc-1"}`,
+			`{"result":{"decision":"accept"}}`},
+		{"execCommandApproval", `{"conversationId":"` + cxThread + `","callId":"c1","command":["touch","x"]}`,
+			`{"result":{"decision":"approved"}}`},
+		{"applyPatchApproval", `{"conversationId":"` + cxThread + `","callId":"c2"}`,
+			`{"result":{"decision":"approved"}}`},
+		{"item/permissions/requestApproval", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"p1","cwd":"/w","startedAtMs":1,"permissions":{"network":{"enabled":true}}}`,
+			`{"result":{"permissions":{"network":{"enabled":true}},"scope":"turn"}}`},
+		{"item/tool/requestUserInput", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"q1","questions":[]}`,
+			`{"error":{"code":-32601,"message":"lux runs unattended and cannot answer item/tool/requestUserInput"}}`},
+	}
+	for i, tc := range cases {
+		id := 100 + i
+		w.send(fmt.Sprintf(`{"id":%d,"method":%q,"params":%s}`, id, tc.method, tc.params))
+		var got map[string]json.RawMessage
+		select {
+		case got = <-w.sent:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: no answer", tc.method)
+		}
+		if string(got["id"]) != fmt.Sprint(id) {
+			t.Fatalf("%s: answered id %s", tc.method, got["id"])
+		}
+		delete(got, "id")
+		delete(got, "jsonrpc")
+		b, _ := json.Marshal(got)
+		if string(b) != tc.want {
+			t.Errorf("%s: answered %s, want %s", tc.method, b, tc.want)
+		}
+	}
+	w.exit()
 }
