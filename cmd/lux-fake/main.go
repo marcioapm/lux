@@ -328,7 +328,8 @@ func (a *agent) runTurn(first prompt, c chan struct{}) (cancelled bool) {
 	}
 	// Steers accepted into a cancelled turn are dropped unread, as Codex
 	// and OpenCode drop them (Claude Code before 2.1.353 reports them
-	// cancelled), or kept for the next turn (keepUnread).
+	// cancelled: LUX_FAKE_CLAUDE_CANCEL_QUEUED), or kept for the next turn
+	// (keepUnread).
 	a.mu.Lock()
 	dropped := a.steer
 	if a.keepUnread {
@@ -923,18 +924,18 @@ func streamJSON() {
 			}
 		case "control_request":
 			queued := []string{}
-			if m.Request.Subtype == "interrupt" && cancelQueued {
-				a.cancelTurn()
-			} else if m.Request.Subtype == "interrupt" {
-				// The lines queued behind the turn stay queued: listed
-				// here, then run as the next turn (claude 2.1.353).
-				a.mu.Lock()
-				for _, p := range append(slices.Clone(a.carry), a.steer...) {
-					if p.id != "" {
-						queued = append(queued, p.id)
+			if m.Request.Subtype == "interrupt" {
+				if !cancelQueued {
+					// The lines queued behind the turn stay queued: listed
+					// here, then run as the next turn (claude 2.1.353).
+					a.mu.Lock()
+					for _, p := range append(slices.Clone(a.carry), a.steer...) {
+						if p.id != "" {
+							queued = append(queued, p.id)
+						}
 					}
+					a.mu.Unlock()
 				}
-				a.mu.Unlock()
 				a.cancelTurn()
 			}
 			a.send(map[string]any{"type": "control_response", "response": map[string]any{
