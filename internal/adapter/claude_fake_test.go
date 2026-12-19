@@ -23,19 +23,7 @@ import (
 // one; two turn ends, then idle; never failed.
 func TestClaudeFakeInterruptRunsTheQueuedLineNext(t *testing.T) {
 	l, rel, written := claudeFakeInterrupt(t)
-	consumed := slices.Index(l, "consumed steer-1")
-	first := slices.Index(l, "turn_end")
-	if first < 0 || consumed < first || !slices.Contains(l[consumed:], "turn_end") {
-		t.Fatalf("the steer was not consumed in the turn after the interrupted one: %q", l)
-	}
-	if n := strings.Count(strings.Join(l, "\n"), "consumed steer-1"); n != 1 {
-		t.Fatalf("consumed %d times: %q", n, l)
-	}
-	for _, s := range l {
-		if strings.HasPrefix(s, "failed steer-1") {
-			t.Fatalf("the steer failed: %q", l)
-		}
-	}
+	checkConsumedOnceInTheNextTurn(t, l)
 	// The wire shape, as relayed: the interrupt's still_queued names the
 	// steer's line, the interrupted turn ends aborted_tools, the steer's
 	// line is written once (no resend), and each turn opens with an init.
@@ -68,6 +56,13 @@ func TestClaudeFakeInterruptResendsACancelledQueuedLine(t *testing.T) {
 	if want := []string{claudeUUID("steer-1"), claudeUUID("steer-1#1")}; !slices.Equal(written["echo steered"], want) {
 		t.Errorf("the steer's line was written under %q, want %q (written, then resent)", written["echo steered"], want)
 	}
+	checkConsumedOnceInTheNextTurn(t, l)
+}
+
+// checkConsumedOnceInTheNextTurn: steer-1 is consumed once, in the turn
+// after the interrupted one, and never fails.
+func checkConsumedOnceInTheNextTurn(t *testing.T, l []string) {
+	t.Helper()
 	consumed := slices.Index(l, "consumed steer-1")
 	first := slices.Index(l, "turn_end")
 	if first < 0 || consumed < first || !slices.Contains(l[consumed:], "turn_end") {
@@ -85,9 +80,9 @@ func TestClaudeFakeInterruptResendsACancelledQueuedLine(t *testing.T) {
 
 // claudeFakeInterrupt runs lux-fake's stream-json (env added to its
 // environment) through the Claude adapter: a prompt whose second line is a
-// long shell sleep, a steer once that tool has started, then an interrupt, until idle after
-// the steer is consumed. It returns the sink's lines, the relays, and the
-// uuids each text was written to the agent under, in order.
+// long shell sleep, a steer once that tool has started, then an interrupt,
+// until idle after the steer is consumed. It returns the sink's lines, the
+// relays, and the uuids each text was written to the agent under, in order.
 func claudeFakeInterrupt(t *testing.T, env ...string) ([]string, *clRelays, map[string][]string) {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "lux-fake")
@@ -111,7 +106,7 @@ func claudeFakeInterrupt(t *testing.T, env ...string) ([]string, *clRelays, map[
 		t.Fatal(err)
 	}
 	sink := &inputSink{}
-	rel := &clRelays{inputSink: sink}
+	rel := &clRelays{inputSink: sink, toolStarted: make(chan struct{})}
 	w := &writtenLines{WriteCloser: stdin}
 	ran := make(chan struct{})
 	go func() {
@@ -121,16 +116,10 @@ func claudeFakeInterrupt(t *testing.T, env ...string) ([]string, *clRelays, map[
 	sink.wait(t, "consumed prompt")
 	// Into the sleep line: its Bash tool_use is out, past the step boundary
 	// after "echo first".
-	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		rel.mu.Lock()
-		n := rel.toolUses
-		rel.mu.Unlock()
-		if n > 0 {
-			break
-		}
-		if time.Now().After(end) {
-			t.Fatalf("the sleep tool never started: %q", sink.lines())
-		}
+	select {
+	case <-rel.toolStarted:
+	case <-waitTimeout():
+		t.Fatalf("the sleep tool never started: %q", sink.lines())
 	}
 	c.Deliver(proto.Input{RequestID: "steer-1", Text: "echo steered"})
 	sink.wait(t, "accepted steer-1 next_step receipt=true")
@@ -146,8 +135,6 @@ func claudeFakeInterrupt(t *testing.T, env ...string) ([]string, *clRelays, map[
 		t.Fatal("adapter did not return")
 	}
 	_ = cmd.Wait()
-	rel.mu.Lock()
-	defer rel.mu.Unlock()
 	return sink.lines(), rel, w.byText()
 }
 
@@ -196,12 +183,12 @@ func (w *writtenLines) byText() map[string][]string {
 // claude.* relays.
 type clRelays struct {
 	*inputSink
-	mu        sync.Mutex
-	queued    []string
-	reasons   []string
-	inits     int
-	cancelled []string // "cancelled <command_uuid>"
-	toolUses  int      // Bash tool_use blocks
+	mu          sync.Mutex
+	queued      []string
+	reasons     []string
+	inits       int
+	cancelled   []string      // "cancelled <command_uuid>"
+	toolStarted chan struct{} // closed at the first Bash tool_use block
 }
 
 func (s *clRelays) Event(typ string, data any) {
@@ -232,7 +219,11 @@ func (s *clRelays) Event(typ string, data any) {
 			_ = json.Unmarshal(m.Message.Content, &blocks)
 			for _, b := range blocks {
 				if b.Type == "tool_use" && b.Name == "Bash" {
-					s.toolUses++
+					select {
+					case <-s.toolStarted:
+					default:
+						close(s.toolStarted)
+					}
 				}
 			}
 		case typ == "claude.command_lifecycle" && m.State == "cancelled":
