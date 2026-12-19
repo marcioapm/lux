@@ -436,7 +436,7 @@ native binary. Codex's is in `@openai/codex@<version>-linux-<arch>`
 OpenCode's in `opencode-linux-<arch>` (`bin/opencode`).
 
 What was re-verified, version by version, is in
-[agent-protocols.md](agent-protocols.md) and `.taskdocs/refresh-findings.md`.
+[agent-protocols.md](agent-protocols.md).
 
 ### Guards are mutation-checked
 

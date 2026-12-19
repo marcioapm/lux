@@ -8,8 +8,7 @@ those versions and the current ones say so in place, and the older behaviour is 
 where lux still handles it. Each fact is tagged **(verified by running)** — confirmed by
 driving the real CLI's stdio protocol from a script — or **(from docs/source)** —
 confirmed by reading vendor docs, `--help`, npm package contents, or the published JSON
-Schema, without a live model call. The probe scripts used on 2026-12-19 and the full
-per-fact table are in `.taskdocs/refresh-findings.md`.
+Schema, without a live model call.
 
 All JSON below is real captured output (trimmed/pretty-printed for readability), not
 hand-written examples, unless noted otherwise.
