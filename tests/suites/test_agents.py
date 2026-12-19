@@ -323,6 +323,9 @@ def test_interrupt_carries_an_unread_steer(lux, runners, hosts, harness):
     if harness.caps.steer_receipt:
         assert consumed and turn_ends[0] < consumed[0] < turn_ends[1], (turn_ends, consumed)
     assert turn_ends[0] < steer_call["start"] < turn_ends[1] and steered in steer_call["output"], (turn_ends, steer_call)
+    # Run once: not by the agent and again by lux's carried copy (agy keeps
+    # the unread steer in its conversation and lux sends it again).
+    assert sum(steered in (c["command"] or "") for c in calls) == 1, calls
     lux.run("terminate", run_id)
 
 
