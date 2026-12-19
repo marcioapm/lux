@@ -78,8 +78,20 @@ func (a *ACP) steerV2(session string, in proto.Input) {
 		a.inputs.fail(a.sink, in, errNoImages)
 		return
 	}
+	n := a.turnN
+	a.steering++
 	a.mu.Unlock()
-	res, err := a.rpc.call("_session/steering", map[string]any{"sessionId": session, "prompt": inputContent(dialectACP, in)})
+	// Whether the turn's result came before OpenCode's answer is decided
+	// in the order OpenCode wrote them (readLoop), not by which goroutine
+	// handles its own first: a steer answered after the result is for the
+	// next turn.
+	var after bool
+	wait, err := a.rpc.startRead("_session/steering", map[string]any{"sessionId": session, "prompt": inputContent(dialectACP, in)},
+		func() { after = a.resultRead.Load() >= n })
+	var res json.RawMessage
+	if err == nil {
+		res, err = wait()
+	}
 	var r struct {
 		Outcome string `json:"outcome"`
 	}
@@ -93,11 +105,21 @@ func (a *ACP) steerV2(session string, in proto.Input) {
 		if err != nil {
 			a.sink.Event(proto.EvWarning, map[string]any{"message": "opencode: _session/steering: " + err.Error() + "; the input starts the next turn"})
 		}
-		a.queueInput(in)
+		// Queued in the same hold of a.mu that ends the steer: a turn
+		// ending meanwhile did not report idle, and this starts the next.
+		a.inputs.forget(in.RequestID)
+		a.mu.Lock()
+		a.steering--
+		a.queue = append(a.queue, in)
+		a.queueBytes += inputSize(in)
+		a.mu.Unlock()
+		a.drain()
+		a.steerSettled()
 		return
 	}
 	a.mu.Lock()
-	over := !a.busy || a.ended
+	a.steering--
+	over := !a.busy || a.ended || after
 	if over {
 		a.flush = true
 	} else {
@@ -109,6 +131,21 @@ func (a *ACP) steerV2(session string, in proto.Input) {
 	a.inputs.accept(a.sink, in, Delivery{Lands: LandsNextStep}, "")
 	if over {
 		a.drain()
+	}
+	a.steerSettled()
+}
+
+// steerSettled reports idle that a turn ending during a steer owed it
+// (endTurn), if the steer started no turn after all.
+func (a *ACP) steerSettled() {
+	a.mu.Lock()
+	idle := a.idleOwed && a.steering == 0 && !a.busy && len(a.queue) == 0 && !a.flush
+	if idle {
+		a.idleOwed = false
+	}
+	a.mu.Unlock()
+	if idle {
+		a.activity(true)
 	}
 }
 

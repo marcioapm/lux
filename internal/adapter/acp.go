@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -173,6 +174,27 @@ type ACP struct {
 	// so that steers OpenCode 2 took are known read once a step starts
 	// after the last of them.
 	v2Step v2Steps
+	// turnN numbers lux's turns (under mu); resultRead is the number of
+	// the latest whose session/prompt result readLoop has read, in the
+	// order of OpenCode's output. steering: _session/steering requests in
+	// flight (under mu); a turn ending meanwhile does not report idle, as
+	// each starts the next turn unless it joins the running one.
+	turnN      uint64
+	resultRead atomic.Uint64
+	steering   int
+	// promptReadHook (tests) runs once a turn's session/prompt result is
+	// handed over, before it is handled.
+	promptReadHook func()
+	// idleOwed: a turn ended with a steer in flight and did not report
+	// idle; the steer reports it if it starts no turn.
+	idleOwed bool
+}
+
+// promptRead runs the promptReadHook of tests.
+func (a *ACP) promptRead() {
+	if a.promptReadHook != nil {
+		a.promptReadHook()
+	}
 }
 
 func NewACP() *ACP { return &ACP{ready: make(chan struct{})} }
@@ -544,12 +566,13 @@ func (a *ACP) drain() {
 		}
 		return
 	}
-	a.busy, a.inflight, a.turnEnd = true, 1, nil
-	session := a.session
+	a.busy, a.inflight, a.turnEnd, a.idleOwed = true, 1, nil, false
+	a.turnN++
+	session, read := a.session, a.readResult(a.turnN)
 	a.mu.Unlock()
 
 	a.activity(false)
-	wait, err := a.rpc.start("session/prompt", map[string]any{"sessionId": session, "prompt": inputContent(dialectACP, in)})
+	wait, err := a.rpc.startRead("session/prompt", map[string]any{"sessionId": session, "prompt": inputContent(dialectACP, in)}, read)
 	if err != nil {
 		a.inputs.fail(a.sink, in, err)
 		a.promptDone(nil, err, true)
@@ -564,8 +587,16 @@ func (a *ACP) drain() {
 	a.inputs.accept(a.sink, in, Delivery{Lands: lands}, "")
 	a.spawn(func() {
 		res, err := wait()
+		a.promptRead()
 		a.promptDone(res, err, true)
 	})
+}
+
+// readResult notes, as readLoop reads it, that turn n's session/prompt
+// result is in (resultRead): a steer OpenCode 2 takes after that is for
+// the next turn.
+func (a *ACP) readResult(n uint64) func() {
+	return func() { a.resultRead.Store(n) }
 }
 
 // flushTurn starts a turn with an empty prompt, for steers OpenCode 2
@@ -574,17 +605,19 @@ func (a *ACP) drain() {
 // a.mu, which it releases.
 func (a *ACP) flushTurn() {
 	a.flush, a.ended = false, false
-	a.busy, a.inflight, a.turnEnd = true, 1, nil
-	session := a.session
+	a.busy, a.inflight, a.turnEnd, a.idleOwed = true, 1, nil, false
+	a.turnN++
+	session, read := a.session, a.readResult(a.turnN)
 	a.mu.Unlock()
 	a.activity(false)
-	wait, err := a.rpc.start("session/prompt", map[string]any{"sessionId": session, "prompt": []any{}})
+	wait, err := a.rpc.startRead("session/prompt", map[string]any{"sessionId": session, "prompt": []any{}}, read)
 	if err != nil {
 		a.promptDone(nil, err, true)
 		return
 	}
 	a.spawn(func() {
 		res, err := wait()
+		a.promptRead()
 		a.promptDone(res, err, true)
 	})
 }
@@ -692,7 +725,10 @@ func (a *ACP) endTurn(data map[string]any) {
 	a.reportTurnEnd(data)
 	a.mu.Lock()
 	a.busy = false
-	idle := len(a.queue) == 0 && !a.flush
+	// A steer OpenCode 2 is answering starts the next turn unless it
+	// joined this one (steerV2): idle waits for it.
+	idle := len(a.queue) == 0 && !a.flush && a.steering == 0
+	a.idleOwed = !idle && a.steering > 0
 	a.mu.Unlock()
 	if idle {
 		a.activity(true)

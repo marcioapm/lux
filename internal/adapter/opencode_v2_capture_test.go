@@ -222,7 +222,8 @@ func TestOpenCode2SteerPromptRequiredGoesToTheNextTurn(t *testing.T) {
 
 // A steer OpenCode took ("injected") as the turn ended, after lux saw the
 // end: OpenCode holds it, so lux starts the next turn at once (an empty
-// prompt) rather than going idle with it unread.
+// prompt) rather than going idle with it unread, and reports no idle
+// in between.
 func TestOpenCode2SteerInjectedAsTheTurnEndsIsRead(t *testing.T) {
 	a, w, sink, prompt := v2Started(t)
 	a.Deliver(proto.Input{RequestID: "s1", Text: "more"})
@@ -236,7 +237,46 @@ func TestOpenCode2SteerInjectedAsTheTurnEndsIsRead(t *testing.T) {
 	}
 	v2End(w, next, "end_turn")
 	sink.waitLast(t, "idle")
-	if l := sink.lines(); count(l, "turn_end") != 2 || !slices.Contains(l, "accepted s1 next_step receipt=false") {
+	// No idle between the turns: the steer was in flight as the first
+	// ended (the first idle is the start's).
+	if l := sink.lines(); count(l, "turn_end") != 2 || count(l, "idle") != 2 || !slices.Contains(l, "accepted s1 next_step receipt=false") {
+		t.Fatalf("lines %q", l)
+	}
+	w.exit()
+}
+
+// A steer OpenCode answers "injected" after it wrote the turn's result
+// (the result line first, then the answer) is for the next turn, even
+// when the adapter handles the answer before the result: lux starts the
+// next turn (an empty prompt) and is not idle in between.
+func TestOpenCode2SteerInjectedAfterTheResultIsRead(t *testing.T) {
+	a := NewOpenCode()
+	hold, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	// The first turn's result is held once read, until the steer's answer
+	// (written after it) has been handled.
+	a.promptReadHook = func() { once.Do(func() { close(hold); <-release }) }
+	w, sink := startWire(t, a, proto.ShimConfig{Prompt: "go", Workdir: "/workspace"})
+	id, _ := w.next("initialize")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + v2Init + `}`)
+	id, _ = w.next("session/new")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"ses_1"}}`)
+	prompt, _ := w.next("session/prompt")
+	sink.wait(t, "accepted prompt")
+	a.Deliver(proto.Input{RequestID: "s1", Text: "more"})
+	steer, _ := w.next("_session/steering")
+	v2End(w, prompt, "end_turn")
+	await(t, hold, "the turn's result read")
+	w.send(`{"jsonrpc":"2.0","id":` + steer + `,"result":{"outcome":"injected"}}`)
+	sink.wait(t, "accepted s1")
+	close(release)
+	next, p := w.next("session/prompt")
+	if string(p["prompt"]) != "[]" {
+		t.Fatalf("flush prompt %s", p["prompt"])
+	}
+	v2End(w, next, "end_turn")
+	sink.waitLast(t, "idle")
+	if l := sink.lines(); count(l, "turn_end") != 2 || count(l, "idle") != 2 {
 		t.Fatalf("lines %q", l)
 	}
 	w.exit()
