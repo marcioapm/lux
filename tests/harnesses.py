@@ -11,6 +11,10 @@ its protocol can do. Each has two variants:
 
 Tests take a `harness` fixture and assert from capabilities, never from a
 harness's name. Adding an agent is one entry in HARNESSES.
+
+Caps verified 2026-12-19 against claude 2.1.353, codex 0.179.0, opencode
+1.19.6 (docs/agent-protocols.md, docs/adapters.md "What each agent
+supports").
 """
 
 from __future__ import annotations
@@ -121,7 +125,8 @@ HARNESSES = [
         real_secrets=lambda: [{"name": "ANTHROPIC_API_KEY", "value": _env("LUX_TEST_ANTHROPIC_API_KEY")}],
         real_env=lambda: {"ANTHROPIC_BASE_URL": b} if (b := _env("LUX_TEST_ANTHROPIC_BASE_URL")) else {},
         # 2.1.280: drops run_in_background from Bash and never
-        # auto-backgrounds a long command.
+        # auto-backgrounds a long command (2.1.353: the steering probes ran
+        # with it and Bash stayed in the foreground, 9/9).
         foreground_env={"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"},
         credentials=("LUX_TEST_ANTHROPIC_API_KEY",),
         secret_values=lambda: [_env("LUX_TEST_ANTHROPIC_API_KEY")],
@@ -130,8 +135,8 @@ HARNESSES = [
         name="codex",
         adapter="codex",
         # openai_base_url keeps Codex's built-in openai provider, which
-        # compacts remotely (codex 0.145.0): the rollout's compacted entry
-        # has an empty message, so there is no summary text.
+        # compacts remotely (codex 0.145.0, again 0.179.0): the rollout's
+        # compacted entry has an empty message, so there is no summary text.
         caps=Caps(steer_joins_turn=True, steer_receipt=True, reports_compaction=True,
                   compaction_relay="codex.item/completed", steer_read_during_tool=True),
         real_command=_codex_command,
