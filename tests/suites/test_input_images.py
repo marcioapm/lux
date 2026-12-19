@@ -22,7 +22,7 @@ from pngword import square_png, word_png
 # The shape each adapter gives the agent a mid-turn image in (lux-fake's
 # name). OpenCode 2.x takes it over ACP (_session/steering), 1.x through
 # prompt_async: by harness, where the two differ.
-SHAPES = {"claude-code": "claude", "codex": "codex-local", "acp": "acp", "opencode": "opencode-file"}
+SHAPES = {"claude-code": "claude", "codex": "codex-local", "acp": "acp", "opencode": "opencode-file", "agy": "acp"}
 HARNESS_SHAPES = {"opencode2": "acp"}
 
 

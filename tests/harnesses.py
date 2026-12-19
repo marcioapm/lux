@@ -11,6 +11,10 @@ its protocol can do. Each has two variants:
 
 Tests take a `harness` fixture and assert from capabilities, never from a
 harness's name. Adding an agent is one entry in HARNESSES.
+
+Caps verified 2026-12-19 against claude 2.1.353, codex 0.179.0, opencode
+1.19.6 (docs/agent-protocols.md, docs/adapters.md "What each agent
+supports").
 """
 
 from __future__ import annotations
@@ -53,6 +57,13 @@ class Caps:
     # announcement of a compaction (claude.system compact_boundary,
     # codex.item/completed contextCompaction); "" where none is relayed.
     compaction_relay: str = ""
+    # The real agent may read a steer while the tool it arrived during
+    # still runs (Codex 0.163 on, verified on 0.179.0: code mode hands new
+    # input to the model at once, and the model may start the steer's tool
+    # before the running one ends). The steer is still read at the next
+    # step, in the same turn; only its order against the running tool is
+    # not fixed. lux-fake reads at the tool's end either way.
+    steer_read_during_tool: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,6 +105,13 @@ def _opencode_keys() -> list[str]:
     return [p["key"] for p in auth.values() if isinstance(p, dict) and p.get("key")]
 
 
+def _agy_models() -> str:
+    """AGY_LLM_GATEWAY_MODELS: the test's model first (the session's), and
+    gemini-3.1-flash-lite, which agy needs to summarise long sessions."""
+    models = [_env("LUX_TEST_AGY_MODEL"), "gemini-3.1-flash-lite"]
+    return ",".join(dict.fromkeys(m for m in models if m))
+
+
 def _codex_command() -> list[str]:
     cmd = ["codex", "-c", "approval_policy=never", "-c", "sandbox_mode=danger-full-access"]
     if base := _env("LUX_TEST_OPENAI_BASE_URL"):
@@ -129,7 +147,8 @@ HARNESSES = [
         real_secrets=lambda: [{"name": "ANTHROPIC_API_KEY", "value": _env("LUX_TEST_ANTHROPIC_API_KEY")}],
         real_env=lambda: {"ANTHROPIC_BASE_URL": b} if (b := _env("LUX_TEST_ANTHROPIC_BASE_URL")) else {},
         # 2.1.280: drops run_in_background from Bash and never
-        # auto-backgrounds a long command.
+        # auto-backgrounds a long command (2.1.353: the steering probes ran
+        # with it and Bash stayed in the foreground, 9/9).
         foreground_env={"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"},
         credentials=("LUX_TEST_ANTHROPIC_API_KEY",),
         secret_values=lambda: [_env("LUX_TEST_ANTHROPIC_API_KEY")],
@@ -138,10 +157,10 @@ HARNESSES = [
         name="codex",
         adapter="codex",
         # openai_base_url keeps Codex's built-in openai provider, which
-        # compacts remotely (codex 0.145.0): the rollout's compacted entry
-        # has an empty message, so there is no summary text.
+        # compacts remotely (codex 0.145.0, again 0.179.0): the rollout's
+        # compacted entry has an empty message, so there is no summary text.
         caps=Caps(steer_joins_turn=True, steer_receipt=True, reports_compaction=True,
-                  compaction_relay="codex.item/completed"),
+                  compaction_relay="codex.item/completed", steer_read_during_tool=True),
         real_command=_codex_command,
         # Its context with no conversation is about 10k tokens; a turn of
         # about 3.5k goes past this, and the next turn starts by compacting.
@@ -177,6 +196,27 @@ HARNESSES = [
         real_secrets=_opencode_secrets,
         credentials=OPENCODE_CREDENTIALS,
         secret_values=_opencode_keys,
+    ),
+    Harness(
+        name="agy",
+        adapter="agy",
+        # agy 1.6.1 (docs/agent-protocols.md): a second session/prompt joins
+        # the running turn, read at its next step, also during its final
+        # step; no receipt; stdin closing ends it cleanly; it compacts on
+        # "/compact" but says nothing of it over ACP, so lux reports none.
+        caps=Caps(steer_joins_turn=True),
+        fake_command=["lux-fake", "acp", "--agy"],
+        real_command=lambda: ["agy", "acp"],
+        # Gateway auth, never a Google sign-in: the key is an env secret
+        # (agy sends it as a Bearer token), the rest plain env (_agy_models).
+        real_secrets=lambda: [{"name": "AGY_LLM_GATEWAY_API_KEY", "value": _env("LUX_TEST_AGY_GATEWAY_API_KEY")}],
+        real_env=lambda: {
+            "AGY_LLM_GATEWAY_URL": _env("LUX_TEST_AGY_GATEWAY_URL"),
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
+            "AGY_LLM_GATEWAY_MODELS": _agy_models(),
+        },
+        credentials=("LUX_TEST_AGY_GATEWAY_API_KEY", "LUX_TEST_AGY_GATEWAY_URL", "LUX_TEST_AGY_MODEL"),
+        secret_values=lambda: [_env("LUX_TEST_AGY_GATEWAY_API_KEY")],
     ),
     # Any other ACP agent: its fake variant is the generic ACP path.
     Harness(name="acp", adapter="acp", caps=Caps()),
