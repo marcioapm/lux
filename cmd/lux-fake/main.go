@@ -787,9 +787,15 @@ func streamJSON() {
 		}
 	}
 	var started []prompt // read in the running turn
+	var initLine func()
 	a.read = func(p prompt) {
 		started = append(started, p)
 		lifecycle(p, "started")
+		// Each turn's system/init comes after its prompt's queued and
+		// started frames, the first turn's too (claude 2.1.353).
+		if len(started) == 1 {
+			initLine()
+		}
 	}
 	a.emit = func(s string) {
 		a.send(map[string]any{"type": "assistant", "session_id": a.session,
@@ -837,12 +843,11 @@ func streamJSON() {
 	} else {
 		a.newSession()
 	}
-	initLine := func() {
+	initLine = func() {
 		a.send(map[string]any{"type": "system", "subtype": "init", "session_id": a.session, "cwd": a.cwd,
 			"claude_code_version": "2.1.353",
 			"capabilities":        []string{"interrupt_receipt_v1", "interrupt_cancel_queued_v1", "msg_lifecycle_v1"}})
 	}
-	initLine()
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT)
@@ -868,13 +873,9 @@ func streamJSON() {
 			p, ok := <-turns
 			return p, ok
 		}
-		turnN := 0
 		for p, ok := next(); ok; p, ok = next() {
 			c, _ := a.startTurn()
 			started = nil
-			if turnN++; turnN > 1 {
-				initLine()
-			}
 			reason := "completed"
 			if a.runTurn(p, c) {
 				reason = "aborted_tools"
