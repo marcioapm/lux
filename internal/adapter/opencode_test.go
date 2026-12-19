@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1395,12 +1397,49 @@ func TestOpenCodeTerminalRefusalBeforeStreamRegistration(t *testing.T) {
 	}
 }
 
-// The command gets a loopback --port only when lux builds it.
+// fakeCLI is an executable that answers --version with version (nothing
+// if empty) and otherwise prints the arguments it was started with.
+func fakeCLI(t *testing.T, version string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "opencode")
+	script := "#!/bin/sh\nfor a; do [ \"$a\" = --version ] && { [ -n \"$V\" ] && echo \"$V\"; exit 0; }; done\necho \"args: $*\"\n"
+	if err := os.WriteFile(p, []byte(strings.Replace(script, "$V", version, 2)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// startedWith is what the agent is started with when argv runs.
+func startedWith(t *testing.T, argv []string) string {
+	t.Helper()
+	out, err := exec.Command(argv[0], argv[1:]...).Output()
+	if err != nil {
+		t.Fatalf("%q: %v", argv, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// The command gets a loopback --port only when lux builds it, and then
+// only for OpenCode 1.x: 2.x refuses the flags (it runs a private server
+// of its own). Which one runs is asked of the CLI itself, as it starts.
 func TestOpenCodeCommand(t *testing.T) {
-	a := NewOpenCode()
-	argv, _ := a.Command(proto.ShimConfig{Command: []string{"opencode", "acp"}, Workdir: "/w"})
-	if len(argv) != 6 || argv[2] != "--port" || argv[4] != "--hostname" || argv[5] != "127.0.0.1" || a.bus == nil || a.bus.dir != "/w" {
-		t.Fatalf("argv %q", argv)
+	for _, c := range []struct{ version, want string }{
+		{"1.19.6", "args: acp --port P --hostname 127.0.0.1"},
+		{"1.19.6-dev", "args: acp --port P --hostname 127.0.0.1"},
+		{"", "args: acp --port P --hostname 127.0.0.1"}, // no answer: as before
+		{"opencode v2.6.4", "args: acp"},
+		{"opencode v2.7.0-beta.1", "args: acp"},
+		{"opencode v10.0.0", "args: acp"},
+	} {
+		a := NewOpenCode()
+		argv, _ := a.Command(proto.ShimConfig{Command: []string{fakeCLI(t, c.version), "acp"}, Workdir: "/w"})
+		if a.bus == nil || a.bus.dir != "/w" || a.steerBus() == nil {
+			t.Fatalf("%s: bus %+v", c.version, a.bus)
+		}
+		got := strings.Replace(startedWith(t, argv), strconv.Itoa(a.bus.port), "P", 1)
+		if got != c.want {
+			t.Fatalf("%q: started with %q, want %q", c.version, got, c.want)
+		}
 	}
 	for _, cmd := range [][]string{{"opencode", "acp", "--port", "5000"}, {"my-agent"}, {"wrapper", "--acp", "--readiness-port", "4097"}, {"wrapper", "--port", "x"},
 		{"wrapper", "--port", "5000", "--port"}, {"wrapper", "--port=5000", "--port=x"}} {

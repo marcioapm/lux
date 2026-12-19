@@ -26,10 +26,11 @@ import (
 // interrupt it cancels the turn (session/cancel) first.
 //
 // OpenCode (NewOpenCode) takes input during a turn at the agent's next
-// step: lux sends it through OpenCode's HTTP server (opencode.go), which
-// says when it was read, or else as a second session/prompt, which
-// OpenCode joins to the running loop. Either way the turn ends once, when
-// every prompt of it has resolved.
+// step. On 1.x lux sends it through OpenCode's HTTP server (opencode.go),
+// which says when it was read, or else as a second session/prompt, which
+// OpenCode joins to the running loop. On 2.x it goes as the _session/steering
+// extension request (opencode_v2.go), without a receipt. Either way the
+// turn ends once, when every prompt of it has resolved.
 //
 // Permission requests are answered by policy, since nobody is watching:
 // the first allow_once option (the Run is already sandboxed; its limits are
@@ -153,6 +154,18 @@ type ACP struct {
 	// permission request.
 	kids              *ocChildren
 	permissionTimeout time.Duration
+
+	// v2: OpenCode 2 or later answered initialize (agentInfo.version).
+	// Its `acp` runs a private server lux cannot reach, so there is no
+	// bus; it takes steers natively (_session/steering: read at the next
+	// step, no receipt) and reports compactions with their summary over
+	// ACP (opencode_v2.go). injected: steers it took during the running
+	// turn. flush: steers it may hold unread with no turn to read them (the
+	// turn was cancelled, or ended as the steer came): the next turn starts
+	// now, with an empty prompt, unless an input is queued to carry them.
+	v2       bool
+	injected int
+	flush    bool
 }
 
 func NewACP() *ACP { return &ACP{ready: make(chan struct{})} }
@@ -226,7 +239,22 @@ func (a *ACP) Command(cfg proto.ShimConfig) ([]string, error) {
 		return argv, nil
 	}
 	a.bus = newOpencodeBus(port, workdir(cfg))
-	return append(slices.Clone(argv), "--port", strconv.Itoa(port), "--hostname", "127.0.0.1"), nil
+	return versionSwitch(argv, port), nil
+}
+
+// versionSwitch is argv run so that the workload process itself asks the
+// CLI its version first (`<argv> --version`, stdin closed) and adds
+// `--port <port> --hostname 127.0.0.1` only below OpenCode 2: 1.x serves
+// its HTTP API from `acp` with them; 2.x refuses them (`Unrecognized flag:
+// --port in command opencode acp`, exit 1) and always runs a private
+// server of its own. 1.x prints "1.19.6", 2.x "opencode v2.6.4"; anything
+// else (no answer, no number) keeps the flags, as before. sh then execs
+// the agent: the same process, user, environment and cgroup. The adapter
+// learns which it got from initialize (agentInfo.version).
+func versionSwitch(argv []string, port int) []string {
+	script := `v=$("$@" --version 2>/dev/null </dev/null); v=${v#opencode }; v=${v#v}; ` +
+		`case ${v%%.*} in ""|*[!0-9]*|0|1) exec "$@" --port ` + strconv.Itoa(port) + ` --hostname 127.0.0.1 ;; esac; exec "$@"`
+	return append([]string{"/bin/sh", "-c", script, "opencode"}, argv...)
 }
 
 // ownPort is the value of a command's last --port N or --port=N argument,
@@ -313,20 +341,7 @@ func (a *ACP) Run(ctx context.Context, p *Process, cfg proto.ShimConfig, sink Si
 	if a.opencode {
 		a.spawn(func() { a.steerLoop(ctx) })
 	}
-	if a.bus != nil {
-		a.bg.Add(1)
-		go func() {
-			defer a.bg.Done()
-			err := a.bus.follow(ctx, a.onBus, func() {
-				a.streamUp()
-				a.settle()
-			}, a.streamDown)
-			if err != nil {
-				a.observerGaveUp(err)
-			}
-		}()
-	}
-	err := a.handshake(cfg)
+	err := a.handshake(ctx, cfg)
 	cfg.PromptAttachments = nil // a.queue holds them while they are needed
 	if err != nil {
 		sink.Event(proto.EvWarning, map[string]any{"message": "acp: " + err.Error()})
@@ -339,12 +354,20 @@ func (a *ACP) Run(ctx context.Context, p *Process, cfg proto.ShimConfig, sink Si
 	return err
 }
 
-func (a *ACP) handshake(cfg proto.ShimConfig) error {
+func (a *ACP) handshake(ctx context.Context, cfg proto.ShimConfig) error {
+	caps := map[string]any{"fs": map[string]bool{"readTextFile": false, "writeTextFile": false}, "terminal": false}
+	if a.opencode {
+		// OpenCode 2: compaction updates with their summary, and child
+		// sessions on their own notification rather than mixed into the
+		// parent's updates (opencode_v2.go). 1.x ignores both (1.19.6).
+		caps["session"] = map[string]any{"compaction": map[string]any{}}
+		caps["_meta"] = map[string]any{ocChildUpdatesMeta: true}
+	}
 	res, err := a.rpc.call("initialize", map[string]any{
 		"protocolVersion": 1,
 		// Terminal and file-system access stay inside the agent: lux does
 		// not proxy them.
-		"clientCapabilities": map[string]any{"fs": map[string]bool{"readTextFile": false, "writeTextFile": false}, "terminal": false},
+		"clientCapabilities": caps,
 		"clientInfo":         map[string]string{"name": "lux", "version": "1"},
 	})
 	if err != nil {
@@ -360,11 +383,18 @@ func (a *ACP) handshake(cfg proto.ShimConfig) error {
 				Image bool `json:"image"`
 			} `json:"promptCapabilities"`
 		} `json:"agentCapabilities"`
+		AgentInfo struct {
+			Version string `json:"version"`
+		} `json:"agentInfo"`
 	}
 	_ = json.Unmarshal(res, &init)
 	a.mu.Lock()
 	a.images = init.AgentCapabilities.PromptCapabilities.Image
 	a.mu.Unlock()
+	if a.opencode && opencodeMajor(init.AgentInfo.Version) >= 2 {
+		a.becomeV2()
+	}
+	a.followBus(ctx)
 	cwd := workdir(cfg)
 	mcp := acpMCPServers(cfg.MCP)
 	if len(mcp) > 0 && !init.AgentCapabilities.MCPCapabilities.HTTP {
@@ -401,6 +431,26 @@ func (a *ACP) handshake(cfg proto.ShimConfig) error {
 		a.mu.Unlock()
 	}
 	return nil
+}
+
+// followBus follows OpenCode's server, if there is one, for the rest of
+// the Run: started once initialize has said which OpenCode runs (2.x has
+// none lux can reach), before the session is opened.
+func (a *ACP) followBus(ctx context.Context) {
+	if a.bus == nil {
+		return
+	}
+	a.bg.Add(1)
+	go func() {
+		defer a.bg.Done()
+		err := a.bus.follow(ctx, a.onBus, func() {
+			a.streamUp()
+			a.settle()
+		}, a.streamDown)
+		if err != nil {
+			a.observerGaveUp(err)
+		}
+	}()
 }
 
 // acpMCPServers are the servers as ACP HTTP McpServer entries.
@@ -443,10 +493,20 @@ func (a *ACP) drain() {
 		a.mu.Unlock()
 		return
 	}
-	if a.busy || len(a.queue) == 0 || a.stopped {
+	if a.busy || a.stopped {
 		a.mu.Unlock()
 		return
 	}
+	if len(a.queue) == 0 {
+		if a.flush {
+			a.flushTurn()
+			return
+		}
+		a.mu.Unlock()
+		return
+	}
+	// Steers OpenCode 2 holds unread are read with this prompt.
+	a.flush = false
 	in := a.queue[0]
 	a.queue[0] = proto.Input{}
 	a.queue = a.queue[1:]
@@ -481,6 +541,27 @@ func (a *ACP) drain() {
 		lands = LandsNextStep
 	}
 	a.inputs.accept(a.sink, in, Delivery{Lands: lands}, "")
+	a.spawn(func() {
+		res, err := wait()
+		a.promptDone(res, err, true)
+	})
+}
+
+// flushTurn starts a turn with an empty prompt, for steers OpenCode 2
+// holds unread with no input queued to carry them: OpenCode reads them
+// with it. No input of the Run's is its; the turn ends as any other. Under
+// a.mu, which it releases.
+func (a *ACP) flushTurn() {
+	a.flush = false
+	a.busy, a.inflight, a.turnEnd = true, 1, nil
+	session := a.session
+	a.mu.Unlock()
+	a.activity(false)
+	wait, err := a.rpc.start("session/prompt", map[string]any{"sessionId": session, "prompt": []any{}})
+	if err != nil {
+		a.promptDone(nil, err, true)
+		return
+	}
 	a.spawn(func() {
 		res, err := wait()
 		a.promptDone(res, err, true)
@@ -573,6 +654,9 @@ func (a *ACP) runCtx() context.Context {
 // not returned, or one not known read, holds its turn end (endHeld) and is
 // settled: that steer may run in a loop after this one.
 func (a *ACP) endTurn(data map[string]any) {
+	if a.v2 {
+		a.v2TurnEnded(data)
+	}
 	if a.steerBus() != nil {
 		a.receipts(a.runCtx())
 		a.mu.Lock()
@@ -587,7 +671,7 @@ func (a *ACP) endTurn(data map[string]any) {
 	a.reportTurnEnd(data)
 	a.mu.Lock()
 	a.busy = false
-	idle := len(a.queue) == 0
+	idle := len(a.queue) == 0 && !a.flush
 	a.mu.Unlock()
 	if idle {
 		a.activity(true)
@@ -935,6 +1019,10 @@ func (a *ACP) steer(in proto.Input) {
 	if !busy {
 		// The turn ended meanwhile: the input starts the next one.
 		a.queueInput(in)
+		return
+	}
+	if a.v2 {
+		a.steerV2(session, in)
 		return
 	}
 	if a.steerBus() != nil {
@@ -1337,6 +1425,9 @@ func (a *ACP) handleNotification(m rpcMsg) {
 	if strings.HasSuffix(u.Kind, "_chunk") && u.Content.Type == "text" &&
 		streamEvent(a.sink, "acp."+u.Kind, p.SessionID+"\x00", p.Update, [][]string{{"content", "text"}}) {
 		return
+	}
+	if u.Kind == "compaction_update" && a.v2 {
+		a.v2Compaction(p.SessionID, p.Update)
 	}
 	if u.Kind == "user_message_chunk" && u.Content.Type == "image" {
 		a.sink.Event("acp."+u.Kind, userImageMeta(p.Update))
