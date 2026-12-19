@@ -169,6 +169,10 @@ type ACP struct {
 	injected int
 	flush    bool
 	ended    bool
+	// v2Step: what the Run's session updates show of its steps (stepSeen),
+	// so that steers OpenCode 2 took are known read once a step starts
+	// after the last of them.
+	v2Step v2Steps
 }
 
 func NewACP() *ACP { return &ACP{ready: make(chan struct{})} }
@@ -1429,6 +1433,9 @@ func (a *ACP) handleNotification(m rpcMsg) {
 		} `json:"content"`
 	}
 	_ = json.Unmarshal(p.Update, &u)
+	if a.isV2() {
+		a.v2Update(p.SessionID, u.Kind, p.Update)
+	}
 	// The agent's reply text is also written to stdout, so `lux logs`
 	// reads like a conversation without an event viewer.
 	a.mu.Lock()

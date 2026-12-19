@@ -102,6 +102,8 @@ func (a *ACP) steerV2(session string, in proto.Input) {
 		a.flush = true
 	} else {
 		a.injected++
+		a.v2Step.injectedAt = a.v2Step.message
+		a.v2Step.toolDone = false
 	}
 	a.mu.Unlock()
 	a.inputs.accept(a.sink, in, Delivery{Lands: LandsNextStep}, "")
@@ -110,8 +112,58 @@ func (a *ACP) steerV2(session string, in proto.Input) {
 	}
 }
 
+// v2Steps is what the Run's session updates show of OpenCode 2's steps.
+// OpenCode reads steers at a step boundary, so a step that starts after
+// the last steer it took (injected) has read them all. A step shows as
+// agent text or thought under a messageId other than the one streaming
+// when that steer was taken, or as a tool_call after a tool call
+// finished since (the next step's; 2.6.4 sends no messageId with tool
+// calls, testdata/opencode-2.6.4-*.ndjson).
+type v2Steps struct {
+	// message: the messageId of the latest agent text or thought;
+	// injectedAt: message when the last steer was taken.
+	message, injectedAt string
+	// toolDone: a tool call finished since the last steer was taken.
+	toolDone bool
+}
+
+// v2Update notes a session/update of OpenCode 2: steers it took are read
+// once a step starts after them (v2Steps); a cancelled turn then has none
+// left to read.
+func (a *ACP) v2Update(session, kind string, update json.RawMessage) {
+	var u struct {
+		MessageID string `json:"messageId"`
+		Status    string `json:"status"`
+	}
+	_ = json.Unmarshal(update, &u)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if session == "" || session != a.session {
+		return
+	}
+	s := &a.v2Step
+	step := false
+	switch kind {
+	case "agent_message_chunk", "agent_thought_chunk":
+		if u.MessageID != "" {
+			step = u.MessageID != s.injectedAt
+			s.message = u.MessageID
+		}
+	case "tool_call":
+		step = s.toolDone
+	case "tool_call_update":
+		if u.Status == "completed" || u.Status == "failed" {
+			s.toolDone = true
+		}
+	}
+	if step && a.injected > 0 {
+		a.injected = 0
+	}
+}
+
 // v2TurnEnded notes what a turn of OpenCode 2 leaves: a cancelled turn
-// that took steers may leave them unread (flush).
+// with steers no step read since it took them may leave them unread
+// (flush).
 func (a *ACP) v2TurnEnded(data map[string]any) {
 	a.mu.Lock()
 	if a.injected > 0 && data["stopReason"] == "cancelled" {

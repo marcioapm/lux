@@ -249,6 +249,32 @@ func TestOpenCode2InputWhenIdleStartsATurn(t *testing.T) {
 	r.stop()
 }
 
+// An interrupt after a steer OpenCode 2 has already read (a step ran
+// after it: its tool, then the next) leaves nothing to read: one turn
+// end, then idle, no empty turn.
+func TestOpenCode2InterruptAfterReadSteerAddsNoTurn(t *testing.T) {
+	r := startFakeOpenCode(t, t.TempDir(), proto.ShimConfig{Prompt: "sh sleep 1 && echo FIRST\nsh sleep 30 && echo SECOND"}, "acp", "--opencode2")
+	running := func(cmd, status string) func([]string) bool {
+		return func([]string) bool {
+			return slices.ContainsFunc(r.sink.eventsOf("acp.tool_call_update"), func(d string) bool {
+				return strings.Contains(d, cmd) && strings.Contains(d, `"status":"`+status+`"`)
+			})
+		}
+	}
+	r.until("the first tool running", running("sleep 1", "in_progress"))
+	r.a.Deliver(proto.Input{RequestID: "s1", Text: "sh echo STEER"})
+	r.until("steer accepted", func(l []string) bool { return slices.Contains(l, "accepted s1 next_step receipt=false") })
+	r.until("the steer's tool done", running("echo STEER", "completed"))
+	r.until("the last tool running", running("sleep 30", "in_progress"))
+	r.a.Deliver(proto.Input{RequestID: "int", Interrupt: true})
+	r.idleAfter(1)
+	time.Sleep(500 * time.Millisecond)
+	if l := r.sink.lines(); count(l, "turn_end") != 1 || l[len(l)-1] != "idle" || count(l, "busy") != 1 {
+		t.Fatalf("lines %q", l)
+	}
+	r.stop()
+}
+
 // "Interrupt now" on OpenCode 2: a steer it took during a long tool, then
 // an interrupt with no text. OpenCode keeps the unread steer; lux starts
 // the next turn at once so it is read (with an empty prompt), the Run is
