@@ -19,7 +19,7 @@ The adapter runs inside the container, in `lux-shim`. Pick one with
 | `acp` | any [ACP](https://agentclientprotocol.com) agent | `session/prompt` | `image` blocks, if the agent advertised `promptCapabilities.image` | queued until the turn ends | `session/cancel` | cancel, close stdin | `session/load` if the agent supports it |
 | `claude-code` | `claude -p --input-format stream-json --output-format stream-json --verbose` | a `user` JSON line, with a `uuid` | `image` blocks (base64 source) | written at once; read at the next step | `control_request` interrupt | **SIGINT** (ends the turn cleanly) | `--resume <session id>` |
 | `codex` | `codex app-server` | `turn/start` | `localImage` items (the files in `$LUX_INPUTS`) | `turn/steer`; read at the next step | `turn/interrupt` | interrupt, close stdin | `thread/resume` |
-| `opencode` | `opencode acp`, with `--port <p> --hostname 127.0.0.1` on 1.x only | as `acp` | 1.x: `file` parts (data URLs) in `prompt_async`; as `acp` over ACP | joined to the running turn; read at the next step (2.x: `_session/steering`) | as `acp` | as `acp` | as `acp` |
+| `opencode` | `opencode acp`, with `--port <p> --hostname 127.0.0.1` on 1.x only; a command lux builds runs as `/bin/sh -c '<version switch>' opencode <argv>`, which asks `<argv> --version` and execs `<argv>` (with the flags on 1.x), and `lux.workload.command` records that wrapper, for 1.x Runs too | as `acp` | 1.x: `file` parts (data URLs) in `prompt_async`; as `acp` over ACP | joined to the running turn; read at the next step (2.x: `_session/steering`) | as `acp` | as `acp` | as `acp` |
 
 The exact messages, verified against the real CLIs, are in
 [agent-protocols.md](agent-protocols.md). Each adapter is tested end to end
@@ -59,7 +59,11 @@ was accepted as records of their own, each at most once per request id
   A runner or luxd from before these records ignores the two later types.
 - A Run says what its adapter does before anything is sent:
   `steer: {lands, receipt}` on `GET /v1/runs/{id}`. The accepted record is
-  what holds for each input (a Codex older than 0.155 has no receipt).
+  what holds for each input (a Codex older than 0.155 has no receipt, nor
+  has OpenCode 2.x). Clients decide whether to wait for
+  `lux.input.consumed` by each input's `lux.input` `receipt` field, not
+  the Run's static `steer.receipt`: that one is per adapter, and says
+  `true` for `opencode` even when the Run's OpenCode is 2.x.
 
 | Adapter | `lands` | `receipt` | accepted | consumed | failed |
 | --- | --- | --- | --- | --- | --- |
