@@ -613,3 +613,67 @@ func TestCodexApprovalAnswers(t *testing.T) {
 	}
 	w.exit()
 }
+
+// codex 0.179.0 (testdata/codex-0.179.0-steer-mid-tool.jsonl, by running,
+// 9/9; from 0.163, where code mode yields on new input by default): a steer
+// sent while a shell command runs is read by the model's next step at
+// once, while the command still runs: its userMessage item comes 5 ms after
+// the turn/steer result, before the command's item/completed (0.155 to
+// 0.160 emitted it after). lux reports it consumed at that item, still one
+// turn, one turn end, then idle.
+func TestCodex0_179SteerReadWhileTheToolRuns(t *testing.T) {
+	lines := testdataLines(t, "codex-0.179.0-steer-mid-tool.jsonl")
+	log := &inputSink{}
+	c := NewCodex()
+	w := startWireSink(t, c, proto.ShimConfig{Prompt: "Run the shell command `sleep 25 && echo slept`, then reply with just: done"}, cxRelays{log})
+	calls := []string{"initialize", "thread/start", "turn/start"}
+	steered := false
+	for _, l := range lines {
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Fatal(err)
+		}
+		if m.ID != nil && m.Method == "" {
+			method := "turn/steer"
+			if len(calls) > 0 {
+				method, calls = calls[0], calls[1:]
+			} else if steered {
+				t.Fatal("a second response in the capture")
+			}
+			if method == "turn/steer" {
+				c.Deliver(proto.Input{RequestID: "steer-1", Text: "Also end your final reply with the word BANANA."})
+				steered = true
+			}
+			id, _ := w.next(method)
+			w.send(`{"id":` + id + strings.TrimPrefix(l, `{"id":`+string(m.ID)))
+			if method == "turn/steer" {
+				log.wait(t, "accepted steer-1 next_step receipt=true")
+			}
+			continue
+		}
+		w.send(l)
+		if strings.Contains(l, `"clientId":"steer-1"`) && strings.Contains(l, `"item/started"`) {
+			log.wait(t, "consumed steer-1")
+		}
+	}
+	log.wait(t, "relay codex.turn/completed "+"01a28eef-934f-7ac2-835b-cfe52a0f9959")
+	w.exit()
+	got := slices.DeleteFunc(log.lines(), func(l string) bool { return strings.HasPrefix(l, "relay ") || strings.HasPrefix(l, "stdout ") })
+	want := []string{"idle", "busy", "accepted prompt next_step receipt=true", "consumed prompt",
+		"accepted steer-1 next_step receipt=true", "consumed steer-1", "turn_end", "idle"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	// Consumed before the command it arrived during completed: the
+	// command's output delta (the one before its item/completed) is
+	// relayed after.
+	all := log.lines()
+	consumed := slices.Index(all, "consumed steer-1")
+	delta := slices.IndexFunc(all, func(l string) bool { return strings.HasPrefix(l, "relay codex.item/commandExecution/outputDelta") })
+	if consumed < 0 || delta < consumed {
+		t.Fatalf("steer consumed at %d, the command's output at %d: %q", consumed, delta, all)
+	}
+}
