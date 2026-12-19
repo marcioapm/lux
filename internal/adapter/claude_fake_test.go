@@ -22,7 +22,7 @@ import (
 // steer is accepted, then consumed once in the turn after the interrupted
 // one; two turn ends, then idle; never failed.
 func TestClaudeFakeInterruptRunsTheQueuedLineNext(t *testing.T) {
-	l, rel, _ := claudeFakeInterrupt(t)
+	l, rel, written := claudeFakeInterrupt(t)
 	consumed := slices.Index(l, "consumed steer-1")
 	first := slices.Index(l, "turn_end")
 	if first < 0 || consumed < first || !slices.Contains(l[consumed:], "turn_end") {
@@ -47,6 +47,12 @@ func TestClaudeFakeInterruptRunsTheQueuedLineNext(t *testing.T) {
 	}
 	if rel.inits != 2 {
 		t.Errorf("%d system/init lines, want one per turn (2)", rel.inits)
+	}
+	if slices.Contains(rel.cancelled, "cancelled "+claudeUUID("steer-1")) {
+		t.Errorf("the steer's line was cancelled: %q", rel.cancelled)
+	}
+	if want := []string{claudeUUID("steer-1")}; !slices.Equal(written["echo steered"], want) {
+		t.Errorf("the steer's line was written under %q, want once, under %q", written["echo steered"], want)
 	}
 }
 
@@ -79,7 +85,7 @@ func TestClaudeFakeInterruptResendsACancelledQueuedLine(t *testing.T) {
 
 // claudeFakeInterrupt runs lux-fake's stream-json (env added to its
 // environment) through the Claude adapter: a prompt whose second line is a
-// long sleep, a steer while it sleeps, then an interrupt, until idle after
+// long shell sleep, a steer once that tool has started, then an interrupt, until idle after
 // the steer is consumed. It returns the sink's lines, the relays, and the
 // uuids each text was written to the agent under, in order.
 func claudeFakeInterrupt(t *testing.T, env ...string) ([]string, *clRelays, map[string][]string) {
@@ -89,7 +95,7 @@ func claudeFakeInterrupt(t *testing.T, env ...string) ([]string, *clRelays, map[
 		t.Fatalf("build lux-fake: %v\n%s", err, out)
 	}
 	c := NewClaude()
-	cfg := proto.ShimConfig{Command: []string{bin}, Workdir: t.TempDir(), Prompt: "echo first\nsleep 30\necho never"}
+	cfg := proto.ShimConfig{Command: []string{bin}, Workdir: t.TempDir(), Prompt: "echo first\nsh sleep 30\necho never"}
 	argv, err := c.Command(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -113,7 +119,19 @@ func claudeFakeInterrupt(t *testing.T, env ...string) ([]string, *clRelays, map[
 		_ = c.Run(t.Context(), &Process{Cmd: cmd, Stdin: w, Stdout: stdout, Stderr: stderr}, cfg, rel)
 	}()
 	sink.wait(t, "consumed prompt")
-	time.Sleep(200 * time.Millisecond) // into the sleep line
+	// Into the sleep line: its Bash tool_use is out, past the step boundary
+	// after "echo first".
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		rel.mu.Lock()
+		n := rel.toolUses
+		rel.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the sleep tool never started: %q", sink.lines())
+		}
+	}
 	c.Deliver(proto.Input{RequestID: "steer-1", Text: "echo steered"})
 	sink.wait(t, "accepted steer-1 next_step receipt=true")
 	if err := c.Interrupt(); err != nil {
@@ -183,6 +201,7 @@ type clRelays struct {
 	reasons   []string
 	inits     int
 	cancelled []string // "cancelled <command_uuid>"
+	toolUses  int      // Bash tool_use blocks
 }
 
 func (s *clRelays) Event(typ string, data any) {
@@ -192,7 +211,10 @@ func (s *clRelays) Event(typ string, data any) {
 			TerminalReason string `json:"terminal_reason"`
 			State          string `json:"state"`
 			CommandUUID    string `json:"command_uuid"`
-			Response       struct {
+			Message        struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+			Response struct {
 				Response json.RawMessage `json:"response"`
 			} `json:"response"`
 		}
@@ -205,6 +227,14 @@ func (s *clRelays) Event(typ string, data any) {
 			s.reasons = append(s.reasons, m.TerminalReason)
 		case typ == "claude.system" && m.Subtype == "init":
 			s.inits++
+		case typ == "claude.assistant":
+			var blocks []struct{ Type, Name string }
+			_ = json.Unmarshal(m.Message.Content, &blocks)
+			for _, b := range blocks {
+				if b.Type == "tool_use" && b.Name == "Bash" {
+					s.toolUses++
+				}
+			}
 		case typ == "claude.command_lifecycle" && m.State == "cancelled":
 			s.cancelled = append(s.cancelled, "cancelled "+m.CommandUUID)
 		}
