@@ -313,8 +313,13 @@ stream-json (`-p --input-format stream-json …`), and Codex's app-server
 (`app-server`), with the steering behaviour each real agent has: a prompt
 sent during a turn is read after the script line running when it came
 (the next step), with Claude Code's `command_lifecycle` frames, Codex's
-`userMessage` items, and OpenCode's event bus and `prompt_async` (`lux-fake
-acp --port <p>`). It follows a script from the prompt (`write f text`,
+`userMessage` items, and OpenCode 1.x's event bus and `prompt_async`
+(`lux-fake acp --port <p>`). `lux-fake acp --opencode2` speaks OpenCode
+2.x instead: `--version` answers `opencode v2.6.4-lux-fake` and `--port`
+exits 1 as 2.x does, steers come as `_session/steering`, a second
+`session/prompt` mid-turn is refused, steers a cancelled turn did not read
+wait for the next prompt, and `compact` sends `compaction_update` with the
+summary (also replayed on `session/load`). It follows a script from the prompt (`write f text`,
 `sleep 5`, `history`, …; see `cmd/lux-fake/main.go`), keeps a transcript on
 a state volume, and resumes from it. Its ACP replies stream in chunks
 without line breaks, as real agents' do. `sh <command>` runs a command as
@@ -372,7 +377,7 @@ makes the harness build the agents' images):
 | --- | --- |
 | Claude Code | `LUX_TEST_ANTHROPIC_API_KEY`, optional `LUX_TEST_ANTHROPIC_BASE_URL`, `LUX_TEST_CLAUDE_MODEL` (default `haiku`) |
 | Codex | `LUX_TEST_OPENAI_API_KEY`, optional `LUX_TEST_OPENAI_BASE_URL`, `LUX_TEST_CODEX_MODEL` |
-| OpenCode | `LUX_TEST_OPENCODE_AUTH` (an `auth.json`), `LUX_TEST_OPENCODE_CONFIG` (an `opencode.json`), `LUX_TEST_OPENCODE_MODEL` (`provider/model`) |
+| OpenCode 1.x (`opencode`) and 2.x (`opencode2`) | `LUX_TEST_OPENCODE_AUTH` (an `auth.json`), `LUX_TEST_OPENCODE_CONFIG` (an `opencode.json`), `LUX_TEST_OPENCODE_MODEL` (`provider/model`); optional `LUX_TEST_OPENCODE_BIN`, `LUX_TEST_OPENCODE2_BIN` (the native binary of each) |
 
 ```bash
 LUX_TEST_ANTHROPIC_API_KEY=sk-… uv run python run_tests.py suites/test_agents.py -m agents
@@ -382,6 +387,35 @@ The harness copies each CLI installed on the developer machine (the native
 binary, never a Node launcher) into a test image built from
 `tests/images/agent`. Credentials go in as secrets, never as mounted
 config.
+
+**OpenCode 1.x and 2.x** are two harnesses on the same adapter and
+credentials: `opencode-real` runs a 1.x binary, `opencode2-real` a 2.x one
+(each image holds it as `opencode`). The harness takes
+`LUX_TEST_OPENCODE_BIN` / `LUX_TEST_OPENCODE2_BIN` if set, else whichever
+of `opencode` and `opencode2` on `PATH` is a native binary of that major
+version (`--version`: `1.19.6`, `opencode v2.6.4`). To run against 2.x
+without installing it, take the platform package's binary from npm:
+
+```bash
+curl -sSLO https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.6.4.tgz   # or -linux-arm64
+tar xzf cli-linux-x64-2.6.4.tgz            # package/bin/opencode is the native binary
+LUX_TEST_OPENCODE2_BIN=$PWD/package/bin/opencode LUX_TEST_OPENCODE_AUTH=… LUX_TEST_OPENCODE_CONFIG=… \
+  LUX_TEST_OPENCODE_MODEL=… uv run python run_tests.py suites/test_agents.py -m agents -k opencode2
+```
+
+(`npm i -g @opencode/cli` links `opencode` and `opencode2` to the binary
+once its postinstall ran; without it `bin/opencode.exe` is a stub script.)
+2.x reads the same `opencode.json` (it migrates a 1.x `provider` block)
+and `auth.json` as 1.x.
+
+**Re-verifying an agent CLI.** `tests/agent-probes/opencode_acp.py` drives
+`opencode acp` over raw stdio, one scenario per run (steer during a tool,
+steer in the final step, cancel with an unread steer, compaction, child
+sessions, resume, images, MCP with headers via
+`tests/agent-probes/mcp_http_server.py`), and logs every message; its
+docstring says how to run it with an isolated `HOME`. It makes model calls
+and belongs to no suite. Run it against a new OpenCode release before
+changing what docs/agent-protocols.md §3b says.
 
 `suites/test_input_images.py::test_real_agent_reads_an_image` checks that
 each real CLI reads a steer's image. For OpenCode, the model's entry in
