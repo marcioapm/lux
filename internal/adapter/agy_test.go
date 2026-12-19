@@ -866,3 +866,39 @@ func TestAgyJoinedSteersCountAgainstThePendingBudget(t *testing.T) {
 	w.next("session/prompt")
 	sink.wait(t, "accepted s3")
 }
+
+// A session/cancel from Interrupt or Deliver(Interrupt) is not written
+// between agySendOne taking a prompt (the turn busy) and writing its
+// session/prompt: agyWriteMu keeps the cancel after the prompt on the wire.
+// The gate is the turn's busy activity, the one hook between the two (a
+// gated stdin write would hold lineWriter's lock and order them anyway).
+func TestAgyCancelIsNotWrittenBetweenAStepsTakeAndItsPrompt(t *testing.T) {
+	for _, how := range []string{"interrupt", "deliver"} {
+		t.Run(how, func(t *testing.T) {
+			g := NewAgy()
+			sink := &gateSink{gate: make(chan struct{}), blocked: make(chan struct{})}
+			w := startWireSink(t, g, proto.ShimConfig{Prompt: "FIRST"}, sink)
+			agyHandshake(t, w)
+			await(t, sink.blocked, "the turn starting")
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if how == "interrupt" {
+					if err := g.Interrupt(); err != nil {
+						t.Errorf("Interrupt: %v", err)
+					}
+				} else {
+					g.Deliver(proto.Input{RequestID: "int", Interrupt: true})
+				}
+			}()
+			time.Sleep(50 * time.Millisecond) // let an unguarded cancel write first
+			close(sink.gate)
+			first, _ := w.next("session/prompt")
+			w.next("session/cancel")
+			await(t, done, "the interrupt's return")
+			w.send(`{"jsonrpc":"2.0","result":{"stopReason":"cancelled"},"id":` + first + `}`)
+			sink.waitLast(t, "idle")
+			w.exit()
+		})
+	}
+}
