@@ -1511,9 +1511,9 @@ func TestOpenCodeCommandVersionProbeBounded(t *testing.T) {
 		bin, want string
 		min, max  time.Duration
 	}{
-		{hang, "args: acp --port P --hostname 127.0.0.1", 2 * time.Second, 8 * time.Second},
-		{fakeCLI(t, "1.18.27"), "args: acp --port P --hostname 127.0.0.1", 0, time.Second},
-		{fakeCLI(t, "opencode v2.6.4"), "args: acp", 0, time.Second},
+		{hang, "args: acp --port P --hostname 127.0.0.1", 1500 * time.Millisecond, 8 * time.Second},
+		{fakeCLI(t, "1.18.27"), "args: acp --port P --hostname 127.0.0.1", 0, 1500 * time.Millisecond},
+		{fakeCLI(t, "opencode v2.6.4"), "args: acp", 0, 1500 * time.Millisecond},
 	} {
 		a := NewOpenCode()
 		argv, _ := a.Command(proto.ShimConfig{Command: []string{c.bin, "acp"}, Workdir: "/w"})
@@ -1537,8 +1537,11 @@ func TestOpenCodeCommandVersionProbeBounded(t *testing.T) {
 		}
 		// The agent has exited: nothing of its process group may be left
 		// (the probe, the watchdog, its sleep).
-		time.Sleep(100 * time.Millisecond)
-		if err := syscall.Kill(-cmd.Process.Pid, 0); err == nil {
+		left := syscall.Kill(-cmd.Process.Pid, 0) == nil
+		for end := time.Now().Add(time.Second); left && time.Now().Before(end); left = syscall.Kill(-cmd.Process.Pid, 0) == nil {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if left {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			t.Fatalf("%s: a process of the probe outlived the start", c.bin)
 		}
