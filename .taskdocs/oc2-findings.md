@@ -119,6 +119,11 @@ By running:
   delivered together with the next `session/prompt` (stored as a user
   message just before it; the next turn saw both). It does not start a turn
   on its own. verified by running (2.6.4, 1/1; database rows inspected).
+  An **empty** `session/prompt` (`prompt: []`) after the cancel reads it:
+  the reply answered the steer (`BANANA`), inbox empty afterwards.
+  verified by running (2.6.4, 1/1; database inspected). Through lux's
+  adapter the same "interrupt now" ran the carried steer's tool in the
+  turn after the cancelled one (2.6.4, 1/1, below).
 
 ## 3. HTTP API of the private server — not reachable, not needed
 
@@ -242,3 +247,23 @@ By running:
   `session/prompt` mid-turn, has no bus (activity from its own turns),
   reads compaction summaries from `compaction_update`, and relays child
   sessions from `opencode/session/child_update`.
+
+## 7. Through lux's adapter (after the change), real binaries
+
+A scratch Go test (`/workspace/out/probes/real_opencode_test.go.txt`, copied
+into `internal/adapter/` only to run, not committed) ran lux's `opencode`
+adapter exactly as the shim does (its `Command`, its own process group,
+isolated HOME) against the real binaries:
+
+| Scenario | 2.6.4 | 1.19.6 |
+| --- | --- | --- |
+| start (version switch) | `acp` without flags; `v2`, no bus, session id | `acp --port … --hostname 127.0.0.1`; bus connected |
+| steer during `sleep 12` | tools FIRST → STEER → SECOND, 1 turn end, `accepted next_step receipt=false` | same order, 1 turn end, `receipt=true` + `consumed` |
+| steer, then interrupt (no text) | carried steer's tool ran in the next turn; 2 turn ends; idle; nothing failed | carried, `consumed carry-1` between the ends |
+| `/compact` | one `lux.compacted`, summary contains the word, `trigger ""` | one, `trigger manual`, summary |
+| stop (stdin close) | exit 0 in 10 ms | exit 0 in 63 ms |
+| resume (new process, `session/load`) | same session, recalls the word, no old compaction re-reported | same |
+| image steered mid-turn | read (`TULIP`), `receipt=false` | (not run) |
+| subagent | 4 `acp.opencode/session/child_update` events (created, running, update, completed) | (1.x: bus relay, unchanged) |
+
+verified by running (1/1 each). No opencode process left afterwards.
