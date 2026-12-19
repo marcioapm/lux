@@ -214,13 +214,20 @@ func v2Started(t *testing.T) (*ACP, *agentWire, *inputSink, string) {
 	t.Helper()
 	a := NewOpenCode()
 	w, sink := startWire(t, a, proto.ShimConfig{Prompt: "go", Workdir: "/workspace"})
+	prompt := v2Open(w)
+	sink.wait(t, "accepted prompt")
+	return a, w, sink, prompt
+}
+
+// v2Open answers initialize as OpenCode 2 and session/new with ses_1; it
+// returns the first session/prompt's request id.
+func v2Open(w *agentWire) string {
 	id, _ := w.next("initialize")
 	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + v2Init + `}`)
 	id, _ = w.next("session/new")
 	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"ses_1"}}`)
 	prompt, _ := w.next("session/prompt")
-	sink.wait(t, "accepted prompt")
-	return a, w, sink, prompt
+	return prompt
 }
 
 func v2End(w *agentWire, id, stop string) {
@@ -289,11 +296,7 @@ func TestOpenCode2SteerInjectedAfterTheResultIsRead(t *testing.T) {
 	// (written after it) has been handled.
 	a.promptReadHook = func() { once.Do(func() { close(hold); <-release }) }
 	w, sink := startWire(t, a, proto.ShimConfig{Prompt: "go", Workdir: "/workspace"})
-	id, _ := w.next("initialize")
-	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + v2Init + `}`)
-	id, _ = w.next("session/new")
-	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"ses_1"}}`)
-	prompt, _ := w.next("session/prompt")
+	prompt := v2Open(w)
 	sink.wait(t, "accepted prompt")
 	a.Deliver(proto.Input{RequestID: "s1", Text: "more"})
 	steer, _ := w.next("_session/steering")
@@ -320,14 +323,10 @@ func TestOpenCode2SteerRefusedGoesToTheNextTurn(t *testing.T) {
 	a := NewOpenCode()
 	sink := &v2Sink{}
 	w := startWireSink(t, a, proto.ShimConfig{Prompt: "go", Workdir: "/workspace"}, sink)
-	id, _ := w.next("initialize")
-	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + v2Init + `}`)
-	id, _ = w.next("session/new")
-	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"ses_1"}}`)
-	prompt, _ := w.next("session/prompt")
+	prompt := v2Open(w)
 	sink.wait(t, "accepted prompt")
 	a.Deliver(proto.Input{RequestID: "s1", Text: "more"})
-	id, _ = w.next("_session/steering")
+	id, _ := w.next("_session/steering")
 	w.send(`{"jsonrpc":"2.0","id":` + id + `,"error":{"code":-32603,"message":"boom"}}`)
 	w.none()
 	v2End(w, prompt, "end_turn")
@@ -381,11 +380,7 @@ func TestOpenCode2SteerWhileTheTurnEndsStartsTheNext(t *testing.T) {
 	a := NewOpenCode()
 	sink := &gatedSink{holding: make(chan struct{}), release: make(chan struct{})}
 	w := startWireSink(t, a, proto.ShimConfig{Prompt: "go", Workdir: "/workspace"}, sink)
-	id, _ := w.next("initialize")
-	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + v2Init + `}`)
-	id, _ = w.next("session/new")
-	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"ses_1"}}`)
-	prompt, _ := w.next("session/prompt")
+	prompt := v2Open(w)
 	v2End(w, prompt, "end_turn")
 	await(t, sink.holding, "the turn end reported")
 	a.Deliver(proto.Input{RequestID: "s1", Text: "more"})

@@ -153,13 +153,7 @@ func (r *fakeRun) until(what string, ok func(l []string) bool) {
 func (r *fakeRun) idleAfter(n int) {
 	r.t.Helper()
 	r.until("idle after turn ends", func(l []string) bool {
-		ends := 0
-		for _, x := range l {
-			if x == "turn_end" {
-				ends++
-			}
-		}
-		return ends >= n && l[len(l)-1] == "idle"
+		return count(l, "turn_end") >= n && l[len(l)-1] == "idle"
 	})
 }
 
