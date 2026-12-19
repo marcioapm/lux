@@ -279,7 +279,7 @@ def test_interrupt_carries_an_unread_steer(lux, runners, hosts, harness):
     """"Interrupt now": a steer accepted during a long tool, then an
     interrupt with no text. The running turn ends, its tool cut short; the
     steer is not failed but run in the turn after it, consumed exactly
-    once."""
+    once (reported so where the adapter has a receipt)."""
     runners.start(hosts[0])
     token = f"{int(time.time() * 1000) % 1000000:06d}"
     steered = f"STEER-{token}"
@@ -314,8 +314,10 @@ def test_interrupt_carries_an_unread_steer(lux, runners, hosts, harness):
     # The interrupted tool never finished its work.
     assert "FIRST" not in [l.strip() for l in (first["output"] or "").splitlines()], first
     # Read and run in the turn after the interrupted one: after its end,
-    # before the next one's.
-    assert len(turn_ends) >= 2 and turn_ends[0] < consumed[0] < turn_ends[1], (turn_ends, consumed)
+    # before the next one's (and reported read there, where it can be).
+    assert len(turn_ends) >= 2, turn_ends
+    if harness.caps.steer_receipt:
+        assert turn_ends[0] < consumed[0] < turn_ends[1], (turn_ends, consumed)
     assert turn_ends[0] < steer_call["start"] < turn_ends[1] and steered in steer_call["output"], (turn_ends, steer_call)
     lux.run("terminate", run_id)
 
