@@ -110,8 +110,7 @@ func (a *ACP) steerV2(session string, in proto.Input) {
 		a.inputs.forget(in.RequestID)
 		a.mu.Lock()
 		a.steering--
-		a.queue = append(a.queue, in)
-		a.queueBytes += inputSize(in)
+		a.queueLocked(in)
 		a.mu.Unlock()
 		a.drain()
 		a.steerSettled()

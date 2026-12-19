@@ -1222,10 +1222,15 @@ func (a *ACP) steerACP(session string, in proto.Input) {
 func (a *ACP) queueInput(in proto.Input) {
 	a.inputs.forget(in.RequestID)
 	a.mu.Lock()
-	a.queue = append(a.queue, in)
-	a.queueBytes += inputSize(in)
+	a.queueLocked(in)
 	a.mu.Unlock()
 	a.drain()
+}
+
+// queueLocked appends input to the queue. Under a.mu.
+func (a *ACP) queueLocked(in proto.Input) {
+	a.queue = append(a.queue, in)
+	a.queueBytes += inputSize(in)
 }
 
 // onBus follows OpenCode's bus: an assistant step answering a steer lux
