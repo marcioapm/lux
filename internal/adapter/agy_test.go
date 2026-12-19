@@ -36,17 +36,23 @@ type agySink struct{ eventSink }
 
 func (s *agySink) Stream(typ, _, text string, wrap func(string) any) { s.Event(typ, wrap(text)) }
 
+// agyHandshake answers initialize and session/new as agy 1.6.1 does.
+func agyHandshake(t *testing.T, w *agentWire) {
+	t.Helper()
+	id, _ := w.next("initialize")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + agyInit + `}`)
+	id, _ = w.next("session/new")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"` + agySession + `"}}`)
+}
+
 // agyStarted runs the agy adapter with a first prompt through initialize,
 // session/new and that prompt's session/prompt, whose id it returns.
 func agyStarted(t *testing.T, cfg proto.ShimConfig) (*Agy, *agentWire, *agySink, string) {
 	t.Helper()
 	g, sink := NewAgy(), &agySink{}
 	w := startWireSink(t, g, cfg, sink)
-	id, _ := w.next("initialize")
-	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + agyInit + `}`)
-	id, _ = w.next("session/new")
-	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"` + agySession + `"}}`)
-	id, _ = w.next("session/prompt")
+	agyHandshake(t, w)
+	id, _ := w.next("session/prompt")
 	sink.wait(t, "accepted prompt")
 	return g, w, sink, id
 }
@@ -386,10 +392,7 @@ func TestAgyInputAsATurnStartsWaitsForTheQueue(t *testing.T) {
 	g := NewAgy()
 	sink := &acceptGate{id: "int", gate: make(chan struct{}), blocked: make(chan struct{})}
 	w := startWireSink(t, g, proto.ShimConfig{Prompt: "sleep 20"}, sink)
-	id, _ := w.next("initialize")
-	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + agyInit + `}`)
-	id, _ = w.next("session/new")
-	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"` + agySession + `"}}`)
+	agyHandshake(t, w)
 	first, _ := w.next("session/prompt")
 	w.send(agyToolCall("tc1", "sleep 20"))
 	sink.waitEvent(t, `"toolCallId":"tc1"`)
@@ -494,11 +497,7 @@ func TestAgyPermissionAllowedOnce(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no answer")
 	}
-	for end := time.Now().Add(5 * time.Second); !strings.Contains(sink.all(), `acp.permission`); time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatalf("events %s", sink.all())
-		}
-	}
+	sink.waitEvent(t, "acp.permission")
 }
 
 // agyReplay drives the agy adapter with a recorded agy 1.6.1 run
@@ -790,10 +789,7 @@ func TestACPDeliverDoesNotBlockOnAFullStdin(t *testing.T) {
 			}
 			gw := &gatedWriter{gate: make(chan struct{}), blocked: make(chan struct{})}
 			w := startWireGated(t, ad, proto.ShimConfig{Prompt: "hi"}, &agySink{}, gw)
-			id, _ := w.next("initialize")
-			w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + agyInit + `}`)
-			id, _ = w.next("session/new")
-			w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"` + agySession + `"}}`)
+			agyHandshake(t, w)
 			await(t, gw.blocked, "the turn-start write")
 			delivered(t, func() { ad.Deliver(proto.Input{RequestID: "s1", Text: "more"}) })
 			delivered(t, func() { ad.Deliver(proto.Input{RequestID: "s2", Text: "more"}) })
@@ -828,10 +824,7 @@ func TestAgyPromptsReachAgyInTheOrderNumbered(t *testing.T) {
 	g := NewAgy()
 	sink := &gateSink{gate: make(chan struct{}), blocked: make(chan struct{})}
 	w := startWireSink(t, g, proto.ShimConfig{Prompt: "FIRST"}, sink)
-	id, _ := w.next("initialize")
-	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + agyInit + `}`)
-	id, _ = w.next("session/new")
-	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"` + agySession + `"}}`)
+	agyHandshake(t, w)
 	await(t, sink.blocked, "the turn starting")
 	delivered(t, func() { g.Deliver(proto.Input{RequestID: "s1", Text: "STEER"}) })
 	time.Sleep(50 * time.Millisecond) // let a writer that does not wait write
