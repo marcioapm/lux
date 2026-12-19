@@ -802,3 +802,52 @@ func TestACPDeliverDoesNotBlockOnAFullStdin(t *testing.T) {
 		})
 	}
 }
+
+// gateSink blocks the first busy activity (a turn starting: drain has
+// numbered the turn's prompt and not yet written it) until gate closes.
+type gateSink struct {
+	agySink
+	gate, blocked chan struct{}
+	once          sync.Once
+}
+
+func (s *gateSink) Activity(idle bool) {
+	if !idle {
+		s.once.Do(func() {
+			close(s.blocked)
+			<-s.gate
+		})
+	}
+	s.agySink.Activity(idle)
+}
+
+// A steer delivered after a turn's first prompt is numbered and before it
+// is written reaches agy after it, under the next request id; the turn's
+// result is the steer's (the newest prompt's).
+func TestAgyPromptsReachAgyInTheOrderNumbered(t *testing.T) {
+	g := NewAgy()
+	sink := &gateSink{gate: make(chan struct{}), blocked: make(chan struct{})}
+	w := startWireSink(t, g, proto.ShimConfig{Prompt: "FIRST"}, sink)
+	id, _ := w.next("initialize")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + agyInit + `}`)
+	id, _ = w.next("session/new")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"` + agySession + `"}}`)
+	await(t, sink.blocked, "the turn starting")
+	delivered(t, func() { g.Deliver(proto.Input{RequestID: "s1", Text: "STEER"}) })
+	time.Sleep(50 * time.Millisecond) // let a writer that does not wait write
+	close(sink.gate)
+	first, p1 := w.next("session/prompt")
+	steer, p2 := w.next("session/prompt")
+	n1, _ := strconv.Atoi(first)
+	n2, _ := strconv.Atoi(steer)
+	if !strings.Contains(string(p1["prompt"]), "FIRST") || !strings.Contains(string(p2["prompt"]), "STEER") || n2 != n1+1 {
+		t.Fatalf("wire order: %s %s, then %s %s", first, p1["prompt"], steer, p2["prompt"])
+	}
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"totalTokens":1}},"id":` + first + `}`)
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn",` + agyUsage + `},"id":` + steer + `}`)
+	sink.waitLast(t, "idle")
+	if ends := sink.turnEnds(); len(ends) != 1 || !strings.Contains(ends[0], `"totalTokens":23103`) {
+		t.Fatalf("turn ends %q", ends)
+	}
+	w.exit()
+}
