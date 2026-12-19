@@ -99,6 +99,10 @@ session's default model). Probe client and scripts:
   not echoed as `user_message_chunk`; the early `end_turn` of the
   previous prompt is sent when agy queues the steer, before any step read
   it). No `_meta`/extension method for steering was advertised.
+- Empty prompts are refused (`-32602 Empty prompt`), so an empty
+  "carry" prompt cannot be used to make agy run unread steers (1/1).
+- Sending an unread steer again as a new prompt after a cancel runs it
+  once (the model saw both copies and ran the command once, 1/1).
 - Print-mode stream-json (`{"event":"user","message":{"role":"user","content":"…"}}`
   lines) runs a message sent during a turn **as the next turn** (two
   `result` events: `FIRST`, then `FIRST BANANA`) (1/1): worse than ACP.
@@ -187,6 +191,12 @@ session's default model). Probe client and scripts:
 - Telemetry: agy writes `telemetry_force_disabled` in gateway mode by itself;
   `acp --disable-telemetry` exists. No telemetry connection was seen.
 
+## 12b. Background shell tasks — verified by running (agy 1.6.1, 2/2)
+- A command that outlasts `WaitMsBeforeAsync` continues as a background task:
+  the model may end its step ("running in the background"), and the result
+  is read by a later step **in the same turn** (one `session/prompt`
+  answer). lux's activity stays busy throughout.
+
 ## 13. ACP vs print-mode stream-json — recommendation: ACP
 - stream-json events: `init {model, cwd, tools}`, `step_update
   {step_index, state ACTIVE|DONE, step_type user_input|agent_response|tool,
@@ -209,5 +219,14 @@ session's default model). Probe client and scripts:
   (`{"mcpServers": {"<name>": {"serverUrl": "...", "headers": {...}}}}`) —
   also as a symlink to a read-only file elsewhere — works (tool called,
   header sent) and the value is **not** copied anywhere under HOME.
-  → the agy adapter writes MCP servers to that file (a credential file on
-  the secrets tmpfs) and sends `mcpServers: []` over ACP.
+- A plugin, `~/.gemini/config/plugins/<name>/{plugin.json,mcp_config.json}`,
+  both files symlinks to read-only files elsewhere, also works and copies
+  nothing (1/1); a dangling link is ignored (1/1). `${VAR}` in a header is
+  not expanded (1/1).
+  → the agy adapter writes MCP servers as the plugin `lux-mcp` (credential
+  files on the secrets tmpfs, linked into HOME) and sends `mcpServers: []`
+  over ACP. Real run through the adapter: tool called, token in no file.
+
+## Default model — verified by running (agy 1.6.1, 2/2)
+- The session's model is the first entry of `AGY_LLM_GATEWAY_MODELS`
+  (both orders tried).
