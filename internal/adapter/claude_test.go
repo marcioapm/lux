@@ -523,7 +523,9 @@ func TestClaude2_1_353InterruptKeepsQueuedLine(t *testing.T) {
 		t.Fatal("capture line not found")
 		return -1
 	}
-	steerQueued := at(func(m map[string]any) bool { return m["state"] == "queued" && m["command_uuid"] == claudeUUID("steer-1") })
+	steerQueued := at(func(m map[string]any) bool {
+		return m["state"] == "queued" && m["command_uuid"] == claudeUUID("steer-1")
+	})
 	for _, l := range lines[:steerQueued] {
 		w.send(l)
 	}
