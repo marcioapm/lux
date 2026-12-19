@@ -57,8 +57,11 @@ type ACP struct {
 	// turn joins it, and the turn's result is its newest prompt's.
 	agy bool
 	// sent numbers the session/prompts of the running turn (agy);
-	// endSeq is the number of the one whose result turnEnd holds.
+	// endSeq is the number of the one whose result turnEnd holds. sendMu
+	// is held from numbering a prompt to writing it, so agy gets them in
+	// the order they are numbered (taken before mu).
 	sent, endSeq int
+	sendMu       sync.Mutex
 	// steps counts the model steps agy has shown begin in the running turn
 	// (a message or thought chunk with a step id not seen before, or a
 	// tool call), stepIDs the ids seen; joined are the steers sent into
@@ -456,6 +459,15 @@ func (a *ACP) setSession(id string) {
 
 // drain sends the next queued input as a prompt, if the agent is idle.
 func (a *ACP) drain() {
+	a.sendMu.Lock()
+	locked := true
+	unlockSend := func() {
+		if locked {
+			locked = false
+			a.sendMu.Unlock()
+		}
+	}
+	defer unlockSend()
 	a.mu.Lock()
 	select {
 	case <-a.ready:
@@ -475,6 +487,7 @@ func (a *ACP) drain() {
 		// Known only since initialize: the input fails, the next is sent.
 		a.mu.Unlock()
 		a.inputs.fail(a.sink, in, errNoImages)
+		unlockSend()
 		a.drain()
 		// The queue that kept the Run busy may now be empty with no turn
 		// started; no turn end will report that.
@@ -491,6 +504,7 @@ func (a *ACP) drain() {
 
 	a.activity(false)
 	wait, err := a.rpc.start("session/prompt", map[string]any{"sessionId": session, "prompt": inputContent(dialectACP, in)})
+	unlockSend()
 	if err != nil {
 		a.inputs.fail(a.sink, in, err)
 		a.promptDone(nil, err, true, 1)
@@ -1068,17 +1082,20 @@ func (a *ACP) steerHTTP(ctx context.Context, session string, in proto.Input) {
 // next turn instead.
 func (a *ACP) steerACP(session string, in proto.Input) {
 	unreadHTTP := a.steerBus() != nil && len(a.inputs.unread("bus")) > 0
+	a.sendMu.Lock()
 	a.mu.Lock()
 	// agy: with no prompt of the turn in flight, the turn is ending (its
 	// end not yet reported): the input starts the next one.
 	ending := a.agy && a.inflight == 0
 	if !a.busy || a.busTurn || a.stopped || unreadHTTP || ending {
 		a.mu.Unlock()
+		a.sendMu.Unlock()
 		a.queueInput(in)
 		return
 	}
 	if len(in.Attachments) > 0 && !a.images {
 		a.mu.Unlock()
+		a.sendMu.Unlock()
 		a.inputs.fail(a.sink, in, errNoImages)
 		return
 	}
@@ -1090,6 +1107,7 @@ func (a *ACP) steerACP(session string, in proto.Input) {
 	}
 	a.mu.Unlock()
 	wait, err := a.rpc.start("session/prompt", map[string]any{"sessionId": session, "prompt": inputContent(dialectACP, in)})
+	a.sendMu.Unlock()
 	if err != nil {
 		a.inputs.fail(a.sink, in, err)
 		a.promptDone(nil, err, false, 0)
