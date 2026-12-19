@@ -97,10 +97,13 @@ def test_agent_calls_an_mcp_server(env, lux, runners, hosts, fake_image, mcp_ser
     assert mcp_server.token not in (Path(env.log_dir) / "luxd.log").read_text(errors="replace")
     assert mcp_server.token not in (Path(hosts[0].log_dir) / "runner.log").read_text(errors="replace")
     if adapter == "agy":
-        lux.run("stop", run_id, "--wait")
+        # The plugin file is a link to the secrets tmpfs (grep -r does not
+        # follow it): the token is in no file on the home volume.
         home = hosts[0].exec("sh", "-c", f"podman volume inspect --format '{{{{.Mountpoint}}}}' lux-{run_id}-home").strip()
         assert hosts[0].exec("sh", "-c", f"grep -rlF {mcp_server.token} {home} 2>/dev/null; true").strip() == "", \
             "the MCP token is on the agent's state volume"
+        link = hosts[0].exec("sh", "-c", f"readlink {home}/.gemini/config/plugins/lux-mcp/mcp_config.json").strip()
+        assert link.startswith("/.lux/secrets/"), link
     lux.run("terminate", run_id)
 
 
