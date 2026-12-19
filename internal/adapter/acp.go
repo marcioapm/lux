@@ -1456,6 +1456,9 @@ func (a *ACP) handleNotification(m rpcMsg) {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
+		// agy's step id (chunks) and tool call status (agyStep).
+		MessageID string `json:"messageId"`
+		Status    string `json:"status"`
 	}
 	_ = json.Unmarshal(p.Update, &u)
 	// The agent's reply text is also written to stdout, so `lux logs`
@@ -1463,7 +1466,7 @@ func (a *ACP) handleNotification(m rpcMsg) {
 	a.mu.Lock()
 	loading := a.loading
 	if a.agy && !loading && a.busy {
-		a.agyStep(p.Update)
+		a.agyStep(u.Kind, u.MessageID, u.Status)
 	}
 	a.mu.Unlock()
 	if u.Kind == "agent_message_chunk" && u.Content.Type == "text" && !loading && u.Content.Text != "" {
@@ -1645,21 +1648,16 @@ type joinedSteer struct {
 // turn, or a tool call while no step is open (a step that streamed nothing
 // before it). A step is open from its beginning until one of its tool calls
 // completes or fails (agy runs the tool, then begins the next step); its own
-// tool calls are not new steps. Under a.mu.
-func (a *ACP) agyStep(update json.RawMessage) {
-	var u struct {
-		Kind      string `json:"sessionUpdate"`
-		MessageID string `json:"messageId"`
-		Status    string `json:"status"`
-	}
-	_ = json.Unmarshal(update, &u)
-	switch u.Kind {
+// tool calls are not new steps. kind, messageID, status: the update's
+// sessionUpdate, messageId and status. Under a.mu.
+func (a *ACP) agyStep(kind, messageID, status string) {
+	switch kind {
 	case "agent_message_chunk", "agent_thought_chunk":
 		if a.stepIDs == nil {
 			a.stepIDs = map[string]bool{}
 		}
-		if !a.stepIDs[u.MessageID] {
-			a.stepIDs[u.MessageID] = true
+		if !a.stepIDs[messageID] {
+			a.stepIDs[messageID] = true
 			a.steps++
 			a.stepOpen = true
 		}
@@ -1669,7 +1667,7 @@ func (a *ACP) agyStep(update json.RawMessage) {
 			a.stepOpen = true
 		}
 	case "tool_call_update":
-		if u.Status == "completed" || u.Status == "failed" {
+		if status == "completed" || status == "failed" {
 			a.stepOpen = false
 		}
 	}
