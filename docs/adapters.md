@@ -492,10 +492,15 @@ Nobody is watching a Run, so permission requests are answered by policy:
   `item/fileChange/requestApproval` with `accept` (Codex takes the legacy
   `approved` there as a rejection), the legacy `execCommandApproval` and
   `applyPatchApproval` with `approved`, `item/permissions/requestApproval`
-  by granting what was asked for the turn. A request nobody can answer
-  unattended (`item/tool/requestUserInput`, an MCP elicitation, …) gets a
-  JSON-RPC error. Run Codex with `approval_policy=never` (as the tests do)
-  and it asks nothing.
+  by granting what was asked for the turn. Every other server request gets
+  a JSON-RPC error: one nobody can answer unattended
+  (`item/tool/requestUserInput`, an MCP server's own elicitation, …), and
+  also an MCP tool-call approval, which Codex sends as
+  `mcpServer/elicitation/request` with `_meta.codex_approval_kind:
+  mcp_tool_call`: Codex maps the error to Decline, so that tool call does
+  not run (lux has always answered it so; approving it is a follow-up).
+  Run Codex with `approval_policy=never` (as the tests do) and it asks
+  nothing; it then refuses such an MCP tool call itself.
 - **Claude Code:** pass the permission mode in `command`, for example
   `["claude", "--permission-mode", "bypassPermissions"]`.
 
