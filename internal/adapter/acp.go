@@ -66,12 +66,14 @@ type ACP struct {
 	// steps counts the model steps agy has shown begin in the running turn
 	// (agyStep), stepIDs the step ids seen, stepOpen whether the newest
 	// step is still open (no tool call of it has finished); joined are the
-	// steers sent into the turn, each with steps when it was sent
-	// (agyCarry).
-	steps    int
-	stepIDs  map[string]bool
-	stepOpen bool
-	joined   []joinedSteer
+	// steers sent into the turn since its newest step began, each with
+	// steps when it was sent (agyCarry), and joinedBytes their inputSize,
+	// counted with the queue against the pending limits.
+	steps       int
+	stepIDs     map[string]bool
+	stepOpen    bool
+	joined      []joinedSteer
+	joinedBytes int
 	// cancelling: a session/cancel was sent to the running agy turn; until
 	// the next turn starts, input waits in the queue (behind an interrupt's
 	// own) rather than joining the turn agy is cancelling.
@@ -579,12 +581,13 @@ func (a *ACP) agySendOne() bool {
 	if start {
 		a.busy, a.inflight, a.turnEnd = true, 1, nil
 		a.sent, a.endSeq = 1, 0
-		a.steps, a.stepIDs, a.joined, a.stepOpen = 0, nil, nil, false
+		a.steps, a.stepIDs, a.joined, a.joinedBytes, a.stepOpen = 0, nil, nil, 0, false
 		a.cancelling = false
 	} else {
 		a.inflight++
 		a.sent++
 		a.joined = append(a.joined, joinedSteer{in, a.steps})
+		a.joinedBytes += inputSize(in)
 	}
 	seq, session := a.sent, a.session
 	a.mu.Unlock()
@@ -1549,7 +1552,14 @@ func (a *ACP) Deliver(in proto.Input) {
 		return
 	}
 	// Past the queue's budget: refused before an interrupt cancels anything.
-	if !steerHTTPPath && in.HasContent() && a.queueBytes+inputSize(in) > maxPendingSteerBytes {
+	// agy: with the steers of the turn that may still be sent again, by
+	// count too.
+	pending := a.queueBytes
+	if a.agy {
+		pending += a.joinedBytes
+	}
+	if !steerHTTPPath && in.HasContent() && (pending+inputSize(in) > maxPendingSteerBytes ||
+		a.agy && len(a.queue)+len(a.joined) >= maxPendingSteers) {
 		a.mu.Unlock()
 		a.inputs.fail(a.sink, in, errors.New(errPendingSteersLimit))
 		return
@@ -1658,19 +1668,27 @@ func (a *ACP) agyStep(kind, messageID, status string) {
 		}
 		if !a.stepIDs[messageID] {
 			a.stepIDs[messageID] = true
-			a.steps++
-			a.stepOpen = true
+			a.agyStepBegins()
 		}
 	case "tool_call":
 		if !a.stepOpen {
-			a.steps++
-			a.stepOpen = true
+			a.agyStepBegins()
 		}
 	case "tool_call_update":
 		if status == "completed" || status == "failed" {
 			a.stepOpen = false
 		}
 	}
+}
+
+// agyStepBegins counts a model step beginning. The steers sent before it
+// may be read by it: none of them is sent again (agyCarry), so they are
+// dropped. Under a.mu.
+func (a *ACP) agyStepBegins() {
+	a.steps++
+	a.stepOpen = true
+	clear(a.joined)
+	a.joined, a.joinedBytes = a.joined[:0], 0
 }
 
 // agyCarry: an agy turn ended cancelled keeps the steers sent into it that
@@ -1681,7 +1699,7 @@ func (a *ACP) agyStep(kind, messageID, status string) {
 // is not sent again (lux cannot tell; agy has no receipt). Under a.mu.
 func (a *ACP) agyCarry(end map[string]any) {
 	joined := a.joined
-	a.joined = nil
+	a.joined, a.joinedBytes, a.stepIDs = nil, 0, nil
 	if end["stopReason"] != "cancelled" || a.stopped {
 		return
 	}

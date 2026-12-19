@@ -851,3 +851,25 @@ func TestAgyPromptsReachAgyInTheOrderNumbered(t *testing.T) {
 	}
 	w.exit()
 }
+
+// Steers sent into the turn that may still be sent again (no step began
+// after them) count against the pending budget with the queue; once a
+// step begins they can no longer be, and no longer count.
+func TestAgyJoinedSteersCountAgainstThePendingBudget(t *testing.T) {
+	g, w, sink, _ := agyStarted(t, proto.ShimConfig{Prompt: "sleep 20"})
+	w.send(agyToolCall("tc1", "sleep 20"))
+	sink.waitEvent(t, `"toolCallId":"tc1"`)
+	big := strings.Repeat("x", maxPendingSteerBytes/2+1)
+	g.Deliver(proto.Input{RequestID: "s1", Text: big})
+	w.next("session/prompt")
+	sink.wait(t, "accepted s1")
+	g.Deliver(proto.Input{RequestID: "s2", Text: big})
+	sink.wait(t, "failed s2: "+errPendingSteersLimit)
+	w.none()
+	w.send(agyUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"tc1","status":"completed"}`))
+	w.send(agyChunk("agent_thought_chunk", "step-2", "next"))
+	sink.waitEvent(t, `"messageId":"step-2"`)
+	g.Deliver(proto.Input{RequestID: "s3", Text: big})
+	w.next("session/prompt")
+	sink.wait(t, "accepted s3")
+}
