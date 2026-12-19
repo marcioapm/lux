@@ -73,9 +73,11 @@ def test_agent_calls_an_mcp_server(env, lux, runners, hosts, fake_image, mcp_ser
     """The agent reaches the server through the adapter's delivery (ACP
     session/new, Claude's --mcp-config, Codex's -c overrides, agy's plugin
     mcp_config.json), with the header from the secret; the call shows as
-    the protocol's tool events, and the token appears nowhere: for agy, not
-    on its state volume either (it would keep session/new's headers in its
-    conversation)."""
+    the protocol's tool events, and the token appears nowhere. For agy, its
+    plugin file is placed as a link to the secrets tmpfs, so the token is
+    not on its state volume (the shim's placement; that lux sends no
+    servers in session/new, which agy would keep in its conversation, is
+    TestAgyMCPServersGoInAFileNotSessionNew's)."""
     runners.start(hosts[0])
     before = len(mcp_server.calls())
     run_id = lux.submit(mcp_spec(fake_image, mcp_server, "mcp-call tools echo hello", adapter))
@@ -97,8 +99,11 @@ def test_agent_calls_an_mcp_server(env, lux, runners, hosts, fake_image, mcp_ser
     assert mcp_server.token not in (Path(env.log_dir) / "luxd.log").read_text(errors="replace")
     assert mcp_server.token not in (Path(hosts[0].log_dir) / "runner.log").read_text(errors="replace")
     if adapter == "agy":
-        # The plugin file is a link to the secrets tmpfs (grep -r does not
-        # follow it): the token is in no file on the home volume.
+        # This guards where the shim places agy's MCP plugin file: a link to
+        # the secrets tmpfs (the readlink assertion). The grep below cannot
+        # fail on lux-fake (it never stores session/new's servers);
+        # TestAgyMCPServersGoInAFileNotSessionNew guards that lux sends none
+        # there.
         home = hosts[0].exec("sh", "-c", f"podman volume inspect --format '{{{{.Mountpoint}}}}' lux-{run_id}-home").strip()
         assert hosts[0].exec("sh", "-c", f"grep -rlF {mcp_server.token} {home} 2>/dev/null; true").strip() == "", \
             "the MCP token is on the agent's state volume"
