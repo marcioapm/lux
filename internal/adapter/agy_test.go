@@ -10,7 +10,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -300,6 +302,118 @@ func TestAgyInterruptDoesNotResendASteerAStepMayHaveRead(t *testing.T) {
 	sink.waitLast(t, "idle")
 	w.none()
 	w.exit()
+}
+
+// After an interrupt, the carried steers and input that came after them
+// reach agy in the order they came, each accepted once, also when agy ends
+// the turn they start while they are joining it (it answers each prompt at
+// once here).
+func TestAgyCarriedSteersKeepTheirOrder(t *testing.T) {
+	for i := range 20 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			g, w, sink, first := agyStarted(t, proto.ShimConfig{Prompt: "sleep 20"})
+			w.send(agyToolCall("tc1", "sleep 20"))
+			sink.waitEvent(t, `"toolCallId":"tc1"`)
+			g.Deliver(proto.Input{RequestID: "S1", Text: "steer S1"})
+			s1, _ := w.next("session/prompt")
+			g.Deliver(proto.Input{RequestID: "S2", Text: "steer S2"})
+			s2, _ := w.next("session/prompt")
+			g.Deliver(proto.Input{RequestID: "int", Interrupt: true})
+			w.next("session/cancel")
+			w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":` + first + `}`)
+			w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":` + s1 + `}`)
+			w.send(`{"jsonrpc":"2.0","result":{"stopReason":"cancelled"},"id":` + s2 + `}`)
+			if i%2 == 1 {
+				sink.waitEvent(t, "acp.turn_end")
+			}
+			g.Deliver(proto.Input{RequestID: "F", Text: "fresh F"})
+			var order []string
+			for _, want := range []string{"S1", "S2", "F"} {
+				id, p := w.next("session/prompt")
+				for _, x := range []string{"S1", "S2", "F"} {
+					if strings.Contains(string(p["prompt"]), " "+x+`"`) {
+						order = append(order, x)
+					}
+				}
+				if order[len(order)-1] != want {
+					t.Fatalf("wire order %q", order)
+				}
+				w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":` + id + `}`)
+			}
+			sink.waitLast(t, "idle")
+			w.none()
+			w.exit()
+			for _, id := range []string{"S1", "S2", "F"} {
+				n := 0
+				for _, l := range sink.lines() {
+					if strings.HasPrefix(l, "accepted "+id+" ") {
+						n++
+					}
+					if strings.HasPrefix(l, "failed") {
+						t.Fatalf("%q", sink.lines())
+					}
+				}
+				if n != 1 {
+					t.Fatalf("%s accepted %d times: %q", id, n, sink.lines())
+				}
+			}
+		})
+	}
+}
+
+// acceptGate blocks the acceptance of input id until gate closes.
+type acceptGate struct {
+	agySink
+	id            string
+	gate, blocked chan struct{}
+	once          sync.Once
+}
+
+func (s *acceptGate) InputAccepted(in proto.Input, d Delivery) {
+	if in.RequestID == s.id {
+		s.once.Do(func() {
+			close(s.blocked)
+			<-s.gate
+		})
+	}
+	s.agySink.InputAccepted(in, d)
+}
+
+// Input delivered as the next turn starts, after its first prompt is
+// written and before what waited with it in the queue has joined it,
+// reaches agy after what waited.
+func TestAgyInputAsATurnStartsWaitsForTheQueue(t *testing.T) {
+	g := NewAgy()
+	sink := &acceptGate{id: "int", gate: make(chan struct{}), blocked: make(chan struct{})}
+	w := startWireSink(t, g, proto.ShimConfig{Prompt: "sleep 20"}, sink)
+	id, _ := w.next("initialize")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + agyInit + `}`)
+	id, _ = w.next("session/new")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"` + agySession + `"}}`)
+	first, _ := w.next("session/prompt")
+	w.send(agyToolCall("tc1", "sleep 20"))
+	sink.waitEvent(t, `"toolCallId":"tc1"`)
+	g.Deliver(proto.Input{RequestID: "int", Text: "do I", Interrupt: true})
+	w.next("session/cancel")
+	g.Deliver(proto.Input{RequestID: "G", Text: "then G"})
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"cancelled"},"id":` + first + `}`)
+	await(t, sink.blocked, "the next turn's first prompt accepted")
+	// (Its acceptance would wait for the ledger, which the gate holds.)
+	go g.Deliver(proto.Input{RequestID: "F", Text: "then F"})
+	time.Sleep(50 * time.Millisecond) // let a writer that does not wait write
+	close(sink.gate)
+	var order []string
+	for range 3 {
+		_, p := w.next("session/prompt")
+		for _, x := range []string{"I", "G", "F"} {
+			if strings.Contains(string(p["prompt"]), " "+x+`"`) {
+				order = append(order, x)
+			}
+		}
+	}
+	if !slices.Equal(order, []string{"I", "G", "F"}) {
+		t.Fatalf("wire order %q", order)
+	}
 }
 
 // Input that comes while the turn's last prompt has been answered and its
