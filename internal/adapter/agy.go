@@ -28,6 +28,7 @@ type Agy struct{ *ACP }
 func NewAgy() *Agy {
 	a := NewACP()
 	a.agy = true
+	a.steerKick = make(chan struct{}, 1)
 	return &Agy{a}
 }
 

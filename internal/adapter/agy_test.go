@@ -598,3 +598,44 @@ func TestLuxFakeAgyMCPFromThePluginFile(t *testing.T) {
 		t.Fatalf("auth seen: %q", auth)
 	}
 }
+
+// delivered runs f (a Deliver) and fails if it has not returned within a
+// second: Deliver must not wait on the agent.
+func delivered(t *testing.T, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Deliver blocked on the agent")
+	}
+}
+
+// Deliver does not wait on the agent's stdin: input to a busy Run whose
+// agent does not read (a turn-start write blocked) returns at once, for acp
+// as for agy.
+func TestACPDeliverDoesNotBlockOnAFullStdin(t *testing.T) {
+	for _, name := range []string{"acp", "agy"} {
+		t.Run(name, func(t *testing.T) {
+			var ad Adapter = NewACP()
+			if name == "agy" {
+				ad = NewAgy()
+			}
+			gw := &gatedWriter{gate: make(chan struct{}), blocked: make(chan struct{})}
+			w := startWireGated(t, ad, proto.ShimConfig{Prompt: "hi"}, &agySink{}, gw)
+			id, _ := w.next("initialize")
+			w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + agyInit + `}`)
+			id, _ = w.next("session/new")
+			w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"` + agySession + `"}}`)
+			await(t, gw.blocked, "the turn-start write")
+			delivered(t, func() { ad.Deliver(proto.Input{RequestID: "s1", Text: "more"}) })
+			delivered(t, func() { ad.Deliver(proto.Input{RequestID: "s2", Text: "more"}) })
+			close(gw.gate)
+			w.next("session/prompt")
+		})
+	}
+}
