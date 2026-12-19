@@ -63,16 +63,14 @@ type ACP struct {
 	// session/cancel from being written between the two.
 	sent, endSeq int
 	agyWriteMu   sync.Mutex
-	// steps counts the model steps agy has shown begin in the running turn
-	// (agyStep), stepIDs the step ids seen, stepOpen whether the newest
-	// step is still open (no tool call of it has finished); joined are the
-	// steers sent into the turn since its newest step began, each with
-	// steps when it was sent (agyCarry), and joinedBytes their inputSize,
-	// counted with the queue against the pending limits.
-	steps       int
+	// stepIDs: step ids seen in the running agy turn (agyStep); stepOpen:
+	// whether its newest step is still open (no tool call of it has
+	// finished); joined: steers sent into the turn since its newest step
+	// began (agyCarry), and joinedBytes their inputSize, counted with the
+	// queue against the pending limits.
 	stepIDs     map[string]bool
 	stepOpen    bool
-	joined      []joinedSteer
+	joined      []proto.Input
 	joinedBytes int
 	// cancelling: a session/cancel was sent to the running agy turn; until
 	// the next turn starts, input waits in the queue (behind an interrupt's
@@ -113,10 +111,9 @@ type ACP struct {
 	// cancelGen counts the session/cancels sent.
 	cancelGen int
 	// steers: inputs for the running turn, in the order they came, which
-	// steerLoop delivers; steerKick wakes it (agy: wakes agySend, which
-	// sends a.queue). steerBytes: their size (text
-	// and image data, inputSize), bounded with their count
-	// (maxPendingSteers).
+	// steerLoop delivers; steerKick wakes it (agy: wakes agySend).
+	// steerBytes: their size (text and image data, inputSize), bounded with
+	// their count (maxPendingSteers).
 	steers     []proto.Input
 	steerBytes int
 	steerKick  chan struct{}
@@ -474,7 +471,10 @@ func (a *ACP) setSession(id string) {
 // agy's prompts are sent by agySend: drain wakes it.
 func (a *ACP) drain() {
 	if a.agy {
-		a.kick()
+		select {
+		case a.steerKick <- struct{}{}:
+		default:
+		}
 		return
 	}
 	a.mu.Lock()
@@ -528,14 +528,6 @@ func (a *ACP) drain() {
 	})
 }
 
-// kick wakes agySend.
-func (a *ACP) kick() {
-	select {
-	case a.steerKick <- struct{}{}:
-	default:
-	}
-}
-
 // agySend sends agy's queue, one prompt at a time in the order the inputs
 // came, until the Run ends: the first while agy is idle starts a turn, and
 // the rest join it as steers while a prompt of it is in flight and no
@@ -581,12 +573,12 @@ func (a *ACP) agySendOne() bool {
 	if start {
 		a.busy, a.inflight, a.turnEnd = true, 1, nil
 		a.sent, a.endSeq = 1, 0
-		a.steps, a.stepIDs, a.joined, a.joinedBytes, a.stepOpen = 0, nil, nil, 0, false
+		a.stepIDs, a.joined, a.joinedBytes, a.stepOpen = nil, nil, 0, false
 		a.cancelling = false
 	} else {
 		a.inflight++
 		a.sent++
-		a.joined = append(a.joined, joinedSteer{in, a.steps})
+		a.joined = append(a.joined, in)
 		a.joinedBytes += inputSize(in)
 	}
 	seq, session := a.sent, a.session
@@ -1646,14 +1638,7 @@ func (a *ACP) Stop() error {
 	return nil
 }
 
-// joinedSteer is a steer sent into a running agy turn, and how many model
-// steps the turn had begun when it was.
-type joinedSteer struct {
-	in    proto.Input
-	steps int
-}
-
-// agyStep counts a model step beginning, from a session/update of the
+// agyStep detects a model step beginning from a session/update of the
 // running turn: a message or thought chunk under a step id not seen in the
 // turn, or a tool call while no step is open (a step that streamed nothing
 // before it). A step is open from its beginning until one of its tool calls
@@ -1681,11 +1666,9 @@ func (a *ACP) agyStep(kind, messageID, status string) {
 	}
 }
 
-// agyStepBegins counts a model step beginning. The steers sent before it
-// may be read by it: none of them is sent again (agyCarry), so they are
-// dropped. Under a.mu.
+// agyStepBegins marks a model step open and drops the steers sent before it:
+// it may read them, so none of them is sent again (agyCarry). Under a.mu.
 func (a *ACP) agyStepBegins() {
-	a.steps++
 	a.stepOpen = true
 	clear(a.joined)
 	a.joined, a.joinedBytes = a.joined[:0], 0
@@ -1693,22 +1676,15 @@ func (a *ACP) agyStepBegins() {
 
 // agyCarry: an agy turn ended cancelled keeps the steers sent into it that
 // no model step read in its conversation, unanswered, and does nothing more
-// with them. Those no step began after (certainly unread) start the next
-// turn: sent again, in the order they came, under the same request ids,
-// before anything queued. One a step began after may have been read, and
-// is not sent again (lux cannot tell; agy has no receipt). Under a.mu.
+// with them. Those still in joined (no step began after them: certainly
+// unread) start the next turn: sent again, in the order they came, under
+// the same request ids, before anything queued. Under a.mu.
 func (a *ACP) agyCarry(end map[string]any) {
-	joined := a.joined
+	joined, joinedBytes := a.joined, a.joinedBytes
 	a.joined, a.joinedBytes, a.stepIDs = nil, 0, nil
-	if end["stopReason"] != "cancelled" || a.stopped {
+	if end["stopReason"] != "cancelled" || a.stopped || len(joined) == 0 {
 		return
 	}
-	var again []proto.Input
-	for _, j := range joined {
-		if j.steps == a.steps {
-			again = append(again, j.in)
-			a.queueBytes += inputSize(j.in)
-		}
-	}
-	a.queue = append(again, a.queue...)
+	a.queueBytes += joinedBytes
+	a.queue = append(joined, a.queue...)
 }
