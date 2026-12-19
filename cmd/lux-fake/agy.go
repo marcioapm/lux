@@ -1,8 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 )
 
@@ -23,6 +26,7 @@ import (
 //     completed, or failed when cancelled, with its output.
 //   - Steers a cancelled turn never read stay in its conversation (the
 //     transcript), and are not run.
+//   - MCP servers also come from plugins' mcp_config.json files (mcp).
 type agyMode struct {
 	on bool
 	mu sync.Mutex
@@ -78,4 +82,38 @@ func (g *agyMode) shell(rpc func(map[string]any), session string, c shellCall) {
 		u["content"] = []any{map[string]any{"type": "content", "content": map[string]string{"type": "text", "text": out}}}
 	}
 	rpc(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": session, "update": u}})
+}
+
+// mcp adds to servers the MCP servers of every plugin under
+// ~/.gemini/config/plugins/*/mcp_config.json, as agy loads them (streamable
+// HTTP: url, or the legacy serverUrl, and headers).
+func (g *agyMode) mcp(servers map[string]mcpServer) map[string]mcpServer {
+	if !g.on {
+		return servers
+	}
+	files, _ := filepath.Glob(filepath.Join(os.Getenv("HOME"), ".gemini", "config", "plugins", "*", "mcp_config.json"))
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcp config:", err)
+			continue
+		}
+		var cfg struct {
+			MCPServers map[string]struct {
+				URL       string            `json:"url"`
+				ServerURL string            `json:"serverUrl"`
+				Headers   map[string]string `json:"headers"`
+			} `json:"mcpServers"`
+		}
+		if err := json.Unmarshal(b, &cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "mcp config:", err)
+			continue
+		}
+		for name, s := range cfg.MCPServers {
+			if u := cmp.Or(s.URL, s.ServerURL); u != "" {
+				servers[name] = mcpServer{URL: u, Headers: s.Headers}
+			}
+		}
+	}
+	return servers
 }

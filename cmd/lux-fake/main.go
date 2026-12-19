@@ -724,7 +724,7 @@ func acp() {
 				"agentInfo": map[string]string{"name": "lux-fake", "version": "1"}})
 		case "session/new":
 			a.cwd = p.Cwd
-			a.setMCP(acpMCP(p.MCPServers))
+			a.setMCP(ag.mcp(acpMCP(p.MCPServers)))
 			a.newSession()
 			reply(m.ID, map[string]any{"sessionId": a.session})
 		case "session/load":
@@ -733,7 +733,7 @@ func acp() {
 				continue
 			}
 			a.cwd = p.Cwd
-			a.setMCP(acpMCP(p.MCPServers))
+			a.setMCP(ag.mcp(acpMCP(p.MCPServers)))
 			for _, e := range a.history() {
 				kind := "agent_message_chunk"
 				if e.Role == "user" {

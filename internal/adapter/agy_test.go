@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/marcioapm/lux/internal/proto"
+	"github.com/marcioapm/lux/internal/spec"
 )
 
 // The agy adapter's own behaviour, against a scripted agent sending what
@@ -422,15 +425,21 @@ func TestAgyReplaySteerCancel(t *testing.T) {
 // the agy adapter, with a first prompt.
 func fakeAgy(t *testing.T, prompt string) (*Agy, *agySink, func()) {
 	t.Helper()
+	return fakeAgyWith(t, proto.ShimConfig{Prompt: prompt}, t.TempDir())
+}
+
+// fakeAgyWith is fakeAgy with cfg (its command set here) and home.
+func fakeAgyWith(t *testing.T, cfg proto.ShimConfig, home string) (*Agy, *agySink, func()) {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "lux-fake")
 	if out, err := exec.Command("go", "build", "-o", bin, "github.com/marcioapm/lux/cmd/lux-fake").CombinedOutput(); err != nil {
 		t.Fatalf("build lux-fake: %v\n%s", err, out)
 	}
 	g, sink := NewAgy(), &agySink{}
-	cfg := proto.ShimConfig{Command: []string{bin, "acp", "--agy"}, Workdir: t.TempDir(), Prompt: prompt}
+	cfg.Command, cfg.Workdir = []string{bin, "acp", "--agy"}, t.TempDir()
 	argv, _ := g.Command(cfg)
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+	cmd.Env = append(os.Environ(), "HOME="+home)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, _ := cmd.StdinPipe()
 	stdout, _ := cmd.StdoutPipe()
@@ -490,5 +499,52 @@ func TestLuxFakeAgyInterruptCarriesTheSteer(t *testing.T) {
 	}
 	if slices.ContainsFunc(sink.lines(), func(l string) bool { return strings.HasPrefix(l, "failed") }) {
 		t.Fatalf("%q", sink.lines())
+	}
+}
+
+// Through lux-fake's agy variant: the MCP servers given as the plugin file
+// CredentialFiles makes (placed as the shim places it, a link to a file
+// elsewhere) are the ones the agent calls, with the header; session/new
+// carries none.
+func TestLuxFakeAgyMCPFromThePluginFile(t *testing.T) {
+	var auth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m struct {
+			ID     *int   `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		auth = append(auth, r.Header.Get("Authorization"))
+		if m.ID == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		res := `{}`
+		if m.Method == "tools/call" {
+			res = `{"content":[{"type":"text","text":"echo: hello"}]}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, *m.ID, res)
+	}))
+	defer srv.Close()
+	cfg := proto.ShimConfig{Prompt: "mcp-call tools echo hello", MCPServers: []spec.MCPServer{{Name: "tools", URL: srv.URL, Headers: []spec.MCPHeader{{Name: "Authorization", Secret: "MCP_TOKEN"}}}}}
+	cfg.ResolveMCP(map[string]string{"MCP_TOKEN": mcpToken})
+	home, secrets := t.TempDir(), t.TempDir()
+	for path, content := range NewAgy().CredentialFiles(cfg, nil, home) {
+		src := filepath.Join(secrets, filepath.Base(path))
+		if err := os.WriteFile(src, content, 0o400); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.MkdirAll(filepath.Dir(path), 0o755)
+		if err := os.Symlink(src, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, sink, stop := fakeAgyWith(t, cfg, home)
+	sink.waitEvent(t, "echo: hello")
+	sink.waitLast(t, "idle")
+	stop()
+	if len(auth) == 0 || slices.ContainsFunc(auth, func(a string) bool { return a != mcpToken }) {
+		t.Fatalf("auth seen: %q", auth)
 	}
 }
