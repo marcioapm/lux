@@ -758,17 +758,32 @@ func acp() {
 // and run next, and the cancelled turn's result says aborted_tools (claude
 // 2.1.353). Each turn starts with a system/init, the prompt's
 // command_lifecycle queued and started before it.
+// LUX_FAKE_CLAUDE_CANCEL_QUEUED=1 speaks the interrupt of Claude Code
+// before 2.1.353 instead: the lines queued behind the turn are cancelled
+// with it (command_lifecycle cancelled, after the turn's result) and
+// still_queued is empty, so lux resends them.
 // SIGINT ends the turn cleanly and exits 0, as the real CLI does in -p
 // mode. When stdin closes, queued turns
 // finish before it exits, as the real CLI does in -p mode.
 func streamJSON() {
 	a := newAgent()
 	a.finalStepEndsTurn = true
-	a.keepUnread = true
+	cancelQueued := os.Getenv("LUX_FAKE_CLAUDE_CANCEL_QUEUED") == "1"
+	a.keepUnread = !cancelQueued
 	lifecycle := func(p prompt, state string) {
 		if p.id != "" {
 			a.send(map[string]any{"type": "command_lifecycle", "command_uuid": p.id, "state": state,
 				"uuid": fmt.Sprintf("lc-%d", time.Now().UnixNano()), "session_id": a.session})
+		}
+	}
+	if cancelQueued {
+		a.dropped = func(ps []prompt) {
+			go func() {
+				time.Sleep(20 * time.Millisecond) // after the result
+				for _, p := range ps {
+					lifecycle(p, "cancelled")
+				}
+			}()
 		}
 	}
 	var started []prompt // read in the running turn
@@ -907,7 +922,9 @@ func streamJSON() {
 			}
 		case "control_request":
 			queued := []string{}
-			if m.Request.Subtype == "interrupt" {
+			if m.Request.Subtype == "interrupt" && cancelQueued {
+				a.cancelTurn()
+			} else if m.Request.Subtype == "interrupt" {
 				// The lines queued behind the turn stay queued: listed
 				// here, then run as the next turn (claude 2.1.353).
 				a.mu.Lock()
