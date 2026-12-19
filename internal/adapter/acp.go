@@ -163,9 +163,12 @@ type ACP struct {
 	// turn. flush: steers it may hold unread with no turn to read them (the
 	// turn was cancelled, or ended as the steer came): the next turn starts
 	// now, with an empty prompt, unless an input is queued to carry them.
+	// ended: the running turn's result is in (endTurn has begun); a steer
+	// OpenCode takes from then on is for the next turn.
 	v2       bool
 	injected int
 	flush    bool
+	ended    bool
 }
 
 func NewACP() *ACP { return &ACP{ready: make(chan struct{})} }
@@ -506,7 +509,7 @@ func (a *ACP) drain() {
 		return
 	}
 	// Steers OpenCode 2 holds unread are read with this prompt.
-	a.flush = false
+	a.flush, a.ended = false, false
 	in := a.queue[0]
 	a.queue[0] = proto.Input{}
 	a.queue = a.queue[1:]
@@ -552,7 +555,7 @@ func (a *ACP) drain() {
 // with it. No input of the Run's is its; the turn ends as any other. Under
 // a.mu, which it releases.
 func (a *ACP) flushTurn() {
-	a.flush = false
+	a.flush, a.ended = false, false
 	a.busy, a.inflight, a.turnEnd = true, 1, nil
 	session := a.session
 	a.mu.Unlock()
@@ -654,7 +657,7 @@ func (a *ACP) runCtx() context.Context {
 // not returned, or one not known read, holds its turn end (endHeld) and is
 // settled: that steer may run in a loop after this one.
 func (a *ACP) endTurn(data map[string]any) {
-	if a.v2 {
+	if a.isV2() {
 		a.v2TurnEnded(data)
 	}
 	if a.steerBus() != nil {
@@ -1021,7 +1024,7 @@ func (a *ACP) steer(in proto.Input) {
 		a.queueInput(in)
 		return
 	}
-	if a.v2 {
+	if a.isV2() {
 		a.steerV2(session, in)
 		return
 	}
@@ -1426,7 +1429,7 @@ func (a *ACP) handleNotification(m rpcMsg) {
 		streamEvent(a.sink, "acp."+u.Kind, p.SessionID+"\x00", p.Update, [][]string{{"content", "text"}}) {
 		return
 	}
-	if u.Kind == "compaction_update" && a.v2 {
+	if u.Kind == "compaction_update" && a.isV2() {
 		a.v2Compaction(p.SessionID, p.Update)
 	}
 	if u.Kind == "user_message_chunk" && u.Content.Type == "image" {

@@ -46,6 +46,13 @@ func opencodeMajor(v string) int {
 	return n
 }
 
+// isV2: OpenCode 2 or later runs.
+func (a *ACP) isV2() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.v2
+}
+
 // becomeV2 is initialize saying OpenCode 2 runs: no bus. Runs before the
 // bus is followed and before any turn, so nothing reads a.bus meanwhile.
 func (a *ACP) becomeV2() {
@@ -61,7 +68,7 @@ func (a *ACP) becomeV2() {
 // read it (flush).
 func (a *ACP) steerV2(session string, in proto.Input) {
 	a.mu.Lock()
-	if !a.busy || a.stopped {
+	if !a.busy || a.ended || a.stopped {
 		a.mu.Unlock()
 		a.queueInput(in)
 		return
@@ -90,7 +97,7 @@ func (a *ACP) steerV2(session string, in proto.Input) {
 		return
 	}
 	a.mu.Lock()
-	over := !a.busy
+	over := !a.busy || a.ended
 	if over {
 		a.flush = true
 	} else {
@@ -110,7 +117,7 @@ func (a *ACP) v2TurnEnded(data map[string]any) {
 	if a.injected > 0 && data["stopReason"] == "cancelled" {
 		a.flush = true
 	}
-	a.injected = 0
+	a.injected, a.ended = 0, true
 	a.mu.Unlock()
 }
 

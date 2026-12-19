@@ -6,7 +6,9 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/marcioapm/lux/internal/proto"
 )
@@ -270,5 +272,50 @@ func TestOpenCode2CancelWithoutSteerAddsNoTurn(t *testing.T) {
 	v2End(w, prompt, "cancelled")
 	sink.waitLast(t, "idle")
 	w.none()
+	w.exit()
+}
+
+// gatedSink holds the first acp.turn_end in Event until release closes:
+// the adapter has the turn's result and has not yet gone idle.
+type gatedSink struct {
+	inputSink
+	once    sync.Once
+	holding chan struct{}
+	release chan struct{}
+}
+
+func (s *gatedSink) Event(typ string, v any) {
+	if typ == "acp.turn_end" {
+		s.once.Do(func() { close(s.holding); <-s.release })
+	}
+	s.inputSink.Event(typ, v)
+}
+
+// A steer that comes once the turn's result is in, before lux has gone
+// idle: OpenCode would hold it for a next prompt, so lux does not send it
+// as a steer; it is the next turn's prompt.
+func TestOpenCode2SteerWhileTheTurnEndsStartsTheNext(t *testing.T) {
+	a := NewOpenCode()
+	sink := &gatedSink{holding: make(chan struct{}), release: make(chan struct{})}
+	w := startWireSink(t, a, proto.ShimConfig{Prompt: "go", Workdir: "/workspace"}, sink)
+	id, _ := w.next("initialize")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + v2Init + `}`)
+	id, _ = w.next("session/new")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"ses_1"}}`)
+	prompt, _ := w.next("session/prompt")
+	v2End(w, prompt, "end_turn")
+	await(t, sink.holding, "the turn end reported")
+	a.Deliver(proto.Input{RequestID: "s1", Text: "more"})
+	time.Sleep(100 * time.Millisecond) // the steer reaches the adapter's steer loop
+	close(sink.release)
+	next, p := w.next("session/prompt")
+	if !strings.Contains(string(p["prompt"]), `"text":"more"`) {
+		t.Fatalf("next prompt %s", p["prompt"])
+	}
+	v2End(w, next, "end_turn")
+	sink.waitLast(t, "idle")
+	if l := sink.lines(); count(l, "turn_end") != 2 || count(l, "accepted s1 next_step receipt=false") != 1 {
+		t.Fatalf("lines %q", l)
+	}
 	w.exit()
 }
