@@ -402,3 +402,43 @@ func TestOpenCode2SteerWhileTheTurnEndsStartsTheNext(t *testing.T) {
 	}
 	w.exit()
 }
+
+// A steer taken while a message is streaming is still unread if only
+// further chunks of that messageId arrive before cancel (a flush turn
+// runs), and is read once a chunk of a new messageId arrives (no flush
+// turn).
+func TestOpenCode2MessageIDResetsInjected(t *testing.T) {
+	chunk := func(w *agentWire, mid string) {
+		w.send(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"` + mid + `","content":{"type":"text","text":"x"}}}}`)
+	}
+	for _, tc := range []struct {
+		name, after string
+		wantFlush   bool
+	}{
+		{"same", "m1", true},
+		{"new", "m2", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, w, sink, prompt := v2Started(t)
+			chunk(w, "m1") // read before the steer's answer, which follows it
+			a.Deliver(proto.Input{RequestID: "s1", Text: "more"})
+			id, _ := w.next("_session/steering")
+			w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"outcome":"injected"}}`)
+			sink.wait(t, "accepted s1")
+			chunk(w, tc.after)
+			_ = a.Interrupt()
+			w.next("session/cancel")
+			v2End(w, prompt, "cancelled")
+			if tc.wantFlush {
+				next, p := w.next("session/prompt")
+				if string(p["prompt"]) != "[]" {
+					t.Fatalf("flush prompt %s", p["prompt"])
+				}
+				v2End(w, next, "end_turn")
+			}
+			sink.waitLast(t, "idle")
+			w.none()
+			w.exit()
+		})
+	}
+}
