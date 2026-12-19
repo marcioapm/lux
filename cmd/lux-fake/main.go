@@ -657,10 +657,8 @@ func acp() {
 			// prompt, at the turn's first step.
 			a.mu.Lock()
 			if len(held) > 0 {
-				a.steer = append([]prompt{first}, a.steer...)
-				first, held = held[0], held[1:]
-				a.steer = append(held, a.steer...)
-				held = nil
+				order := append(append(held, first), a.steer...)
+				first, a.steer, held = order[0], order[1:], nil
 			}
 			a.mu.Unlock()
 		}
