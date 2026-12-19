@@ -14,7 +14,7 @@ import (
 )
 
 // Recorded OpenCode 2.6.4 sessions (testdata/opencode-2.6.4-*.ndjson,
-// from /workspace/out/probes/acp_probe.py, paths and ids as recorded,
+// from tests/agent-probes/opencode_acp.py, paths and ids as recorded,
 // configOptions trimmed): {"dir": "out"|"in", "msg": <JSON-RPC message>},
 // out what the client sent, in what OpenCode sent.
 
@@ -27,8 +27,9 @@ type capturedAgent struct {
 	t     *testing.T
 	w     *agentWire
 	steps []capStep
-	// sent: the params of each request the adapter sent, by method.
-	sent map[string]map[string]json.RawMessage
+	// sent: the params of each request the adapter sent, by method (the
+	// first); last: the latest.
+	sent, last map[string]map[string]json.RawMessage
 }
 
 type capStep struct {
@@ -92,6 +93,10 @@ func (c *capturedAgent) replay(deliver, after map[string]func(), skip ...string)
 			if _, seen := c.sent[s.method]; !seen {
 				c.sent[s.method] = params
 			}
+			if c.last == nil {
+				c.last = map[string]map[string]json.RawMessage{}
+			}
+			c.last[s.method] = params
 			if len(s.id) > 0 {
 				ids[string(s.id)], methods[string(s.id)] = id, s.method
 			}
@@ -169,6 +174,33 @@ func TestOpenCode2CapturedCompaction(t *testing.T) {
 	_ = json.Unmarshal([]byte(strings.TrimPrefix(got[0], "compacted ")), &comp)
 	if comp.SessionID != "ses_d70ffa9d5ffe22Gt2kQZviOCma" || !strings.HasPrefix(comp.Summary, "## Objective") || !strings.HasSuffix(comp.Summary, "Secret word to remember: kiwi") {
 		t.Fatalf("compaction %+v", comp)
+	}
+	w.exit()
+}
+
+// The recorded cancel of 2.6.4: a steer taken ("injected") during the
+// shell tool, then an interrupt carrying text. The cancelled turn ends
+// (its tool failed, stopReason cancelled), and the interrupt's text is the
+// next session/prompt, which reads the unread steer with it: no empty
+// prompt besides, nothing failed, two turn ends, idle.
+func TestOpenCode2CapturedCancel(t *testing.T) {
+	a := NewOpenCode()
+	w, sink := startWire(t, a, proto.ShimConfig{Prompt: "Use bash to run `sleep 20; echo one`, then reply with just: finished", Workdir: "/workspace"})
+	c := &capturedAgent{t: t, w: w, steps: loadCapture(t, "opencode-2.6.4-cancel.ndjson")}
+	c.replay(map[string]func(){
+		"_session/steering": func() { a.Deliver(proto.Input{RequestID: "s1", Text: "Also say BANANA at the end."}) },
+		"session/cancel":    func() { a.Deliver(proto.Input{RequestID: "now", Interrupt: true, Text: "Reply with just: ok"}) },
+	}, map[string]func(){
+		"_session/steering": func() { sink.wait(t, "accepted s1") },
+	})
+	sink.waitLast(t, "idle")
+	w.none()
+	if p := string(c.last["session/prompt"]["prompt"]); !strings.Contains(p, `"text":"Reply with just: ok"`) {
+		t.Fatalf("next prompt %s", p)
+	}
+	l := sink.lines()
+	if count(l, "turn_end") != 2 || !slices.Contains(l, "accepted s1 next_step receipt=false") || slices.ContainsFunc(l, func(x string) bool { return strings.HasPrefix(x, "failed") }) {
+		t.Fatalf("lines %q", l)
 	}
 	w.exit()
 }
