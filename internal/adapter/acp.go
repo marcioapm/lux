@@ -53,6 +53,20 @@ type ACP struct {
 	images bool
 	inputs inputLedger
 
+	// agy: the Antigravity CLI (NewAgy). A second session/prompt during a
+	// turn joins it, and the turn's result is its newest prompt's.
+	agy bool
+	// sent numbers the session/prompts of the running turn (agy);
+	// endSeq is the number of the one whose result turnEnd holds.
+	sent, endSeq int
+	// steps counts the model steps agy has shown begin in the running turn
+	// (a message or thought chunk with a step id not seen before, or a
+	// tool call), stepIDs the ids seen; joined are the steers sent into
+	// the turn, each with steps when it was sent (agyCarry).
+	steps   int
+	stepIDs map[string]bool
+	joined  []joinedSteer
+
 	// OpenCode only. bus: OpenCode's server, followed for activity; lux
 	// steers through it and reads receipts from it only when lux built the
 	// command (steerBus). ocUser, ocPassword: its Basic auth, from the
@@ -367,6 +381,12 @@ func (a *ACP) handshake(cfg proto.ShimConfig) error {
 	a.mu.Unlock()
 	cwd := workdir(cfg)
 	mcp := acpMCPServers(cfg.MCP)
+	if a.agy {
+		// agy stores the mcpServers of session/new in its conversation,
+		// header values too: they go in a file on the secrets tmpfs
+		// instead (Agy.CredentialFiles).
+		mcp = []any{}
+	}
 	if len(mcp) > 0 && !init.AgentCapabilities.MCPCapabilities.HTTP {
 		// ACP lets a client send only transports the agent advertises.
 		a.sink.Event(proto.EvWarning, map[string]any{"message": "the agent does not support HTTP MCP servers: workload.mcpServers are not given to it"})
@@ -464,6 +484,8 @@ func (a *ACP) drain() {
 		return
 	}
 	a.busy, a.inflight, a.turnEnd = true, 1, nil
+	a.sent, a.endSeq = 1, 0
+	a.steps, a.stepIDs, a.joined = 0, nil, nil
 	session := a.session
 	a.mu.Unlock()
 
@@ -471,20 +493,44 @@ func (a *ACP) drain() {
 	wait, err := a.rpc.start("session/prompt", map[string]any{"sessionId": session, "prompt": inputContent(dialectACP, in)})
 	if err != nil {
 		a.inputs.fail(a.sink, in, err)
-		a.promptDone(nil, err, true)
+		a.promptDone(nil, err, true, 1)
 		return
 	}
 	// A prompt that starts a turn is read by its first step; lux has no
 	// signal for that on ACP.
 	lands := LandsNextTurn
-	if a.opencode {
+	if a.opencode || a.agy {
 		lands = LandsNextStep
 	}
 	a.inputs.accept(a.sink, in, Delivery{Lands: lands}, "")
 	a.spawn(func() {
 		res, err := wait()
-		a.promptDone(res, err, true)
+		a.promptDone(res, err, true, 1)
 	})
+	if a.agy {
+		a.joinQueued()
+	}
+}
+
+// joinQueued sends what else waits in the queue into the agy turn just
+// started, as steers, in order (the steers an interrupt left unread go
+// again as one turn). It stops when no prompt of the turn is in flight
+// (the turn is ending: the rest starts the next one).
+func (a *ACP) joinQueued() {
+	for {
+		a.mu.Lock()
+		if !a.busy || a.inflight == 0 || a.stopped || len(a.queue) == 0 {
+			a.mu.Unlock()
+			return
+		}
+		in := a.queue[0]
+		a.queue[0] = proto.Input{}
+		a.queue = a.queue[1:]
+		a.queueBytes -= inputSize(in)
+		session := a.session
+		a.mu.Unlock()
+		a.steerACP(session, in)
+	}
 }
 
 // spawn runs f on a goroutine Run joins before it returns; none once Run
@@ -505,8 +551,13 @@ func (a *ACP) spawn(f func()) bool {
 
 // promptDone is a session/prompt of the running turn resolving; the last
 // one ends the turn. first: the prompt that started the turn, whose result
-// the turn's acp.turn_end carries.
-func (a *ACP) promptDone(res json.RawMessage, err error, first bool) {
+// the turn's acp.turn_end carries. agy is the other way round: it answers
+// a prompt end_turn as soon as a newer one joins its turn, and only the
+// newest when the turn ends, with the turn's stop reason (cancelled after
+// an interrupt) and usage; so the turn's result is that of the prompt sent
+// last (seq, the order they were sent in), whatever order lux reads the
+// answers in.
+func (a *ACP) promptDone(res json.RawMessage, err error, first bool, seq int) {
 	var pr struct {
 		StopReason string          `json:"stopReason"`
 		Usage      json.RawMessage `json:"usage"`
@@ -518,7 +569,12 @@ func (a *ACP) promptDone(res json.RawMessage, err error, first bool) {
 	}
 	a.mu.Lock()
 	a.inflight--
-	if first || a.turnEnd == nil {
+	switch {
+	case a.agy:
+		if seq > a.endSeq || a.turnEnd == nil {
+			a.turnEnd, a.endSeq = data, seq
+		}
+	case first || a.turnEnd == nil:
 		a.turnEnd = data
 	}
 	if a.inflight > 0 {
@@ -587,6 +643,9 @@ func (a *ACP) endTurn(data map[string]any) {
 	a.reportTurnEnd(data)
 	a.mu.Lock()
 	a.busy = false
+	if a.agy {
+		a.agyCarry(data)
+	}
 	idle := len(a.queue) == 0
 	a.mu.Unlock()
 	if idle {
@@ -1010,7 +1069,10 @@ func (a *ACP) steerHTTP(ctx context.Context, session string, in proto.Input) {
 func (a *ACP) steerACP(session string, in proto.Input) {
 	unreadHTTP := a.steerBus() != nil && len(a.inputs.unread("bus")) > 0
 	a.mu.Lock()
-	if !a.busy || a.busTurn || a.stopped || unreadHTTP {
+	// agy: with no prompt of the turn in flight, the turn is ending (its
+	// end not yet reported): the input starts the next one.
+	ending := a.agy && a.inflight == 0
+	if !a.busy || a.busTurn || a.stopped || unreadHTTP || ending {
 		a.mu.Unlock()
 		a.queueInput(in)
 		return
@@ -1021,17 +1083,22 @@ func (a *ACP) steerACP(session string, in proto.Input) {
 		return
 	}
 	a.inflight++
+	a.sent++
+	seq := a.sent
+	if a.agy {
+		a.joined = append(a.joined, joinedSteer{in, a.steps})
+	}
 	a.mu.Unlock()
 	wait, err := a.rpc.start("session/prompt", map[string]any{"sessionId": session, "prompt": inputContent(dialectACP, in)})
 	if err != nil {
 		a.inputs.fail(a.sink, in, err)
-		a.promptDone(nil, err, false)
+		a.promptDone(nil, err, false, 0)
 		return
 	}
 	a.inputs.accept(a.sink, in, Delivery{Lands: LandsNextStep}, "")
 	a.spawn(func() {
 		res, err := wait()
-		a.promptDone(res, err, false)
+		a.promptDone(res, err, false, seq)
 	})
 }
 
@@ -1328,6 +1395,9 @@ func (a *ACP) handleNotification(m rpcMsg) {
 	// reads like a conversation without an event viewer.
 	a.mu.Lock()
 	loading := a.loading
+	if a.agy && !loading && a.busy {
+		a.agyStep(p.Update)
+	}
 	a.mu.Unlock()
 	if u.Kind == "agent_message_chunk" && u.Content.Type == "text" && !loading && u.Content.Text != "" {
 		a.sink.Stdout([]byte(u.Content.Text))
@@ -1394,6 +1464,8 @@ func (a *ACP) handleRequest(m rpcMsg) {
 func (a *ACP) Deliver(in proto.Input) {
 	a.mu.Lock()
 	steerHTTPPath := a.opencode && a.busy && !a.busTurn && !a.stopped && !a.closed && !in.Interrupt && in.HasContent()
+	// agy joins a second session/prompt to the running turn.
+	steerJoin := a.agy && a.busy && !a.stopped && !a.closed && !in.Interrupt && in.HasContent()
 	// An input bound for session/prompt is refused before anything is
 	// queued or cancelled: an interrupt carrying images the agent cannot
 	// take must not end the running turn. (A steer to OpenCode may still go
@@ -1428,6 +1500,12 @@ func (a *ACP) Deliver(in proto.Input) {
 				a.inputs.accept(a.sink, in, Delivery{Lands: LandsNextTurn}, "interrupt")
 			}
 		}
+		return
+	}
+	if steerJoin {
+		session := a.session
+		a.mu.Unlock()
+		a.steerACP(session, in)
 		return
 	}
 	if steerHTTPPath {
@@ -1483,4 +1561,61 @@ func (a *ACP) Stop() error {
 	a.mu.Unlock()
 	a.rpc.lw.close()
 	return nil
+}
+
+// joinedSteer is a steer sent into a running agy turn, and how many model
+// steps the turn had begun when it was.
+type joinedSteer struct {
+	in    proto.Input
+	steps int
+}
+
+// agyStep counts a model step beginning, from a session/update of the
+// running turn: a message or thought chunk under a step id not seen in the
+// turn, or a tool call (which a step makes). Under a.mu.
+func (a *ACP) agyStep(update json.RawMessage) {
+	var u struct {
+		Kind       string `json:"sessionUpdate"`
+		MessageID  string `json:"messageId"`
+		ToolCallID string `json:"toolCallId"`
+	}
+	_ = json.Unmarshal(update, &u)
+	id := ""
+	switch u.Kind {
+	case "agent_message_chunk", "agent_thought_chunk":
+		id = "m:" + u.MessageID
+	case "tool_call":
+		id = "t:" + u.ToolCallID
+	default:
+		return
+	}
+	if a.stepIDs == nil {
+		a.stepIDs = map[string]bool{}
+	}
+	if !a.stepIDs[id] {
+		a.stepIDs[id] = true
+		a.steps++
+	}
+}
+
+// agyCarry: an agy turn ended cancelled keeps the steers sent into it that
+// no model step read in its conversation, unanswered, and does nothing more
+// with them. Those no step began after (certainly unread) start the next
+// turn: sent again, in the order they came, under the same request ids,
+// before anything queued. One a step began after may have been read, and
+// is not sent again (lux cannot tell; agy has no receipt). Under a.mu.
+func (a *ACP) agyCarry(end map[string]any) {
+	joined := a.joined
+	a.joined = nil
+	if end["stopReason"] != "cancelled" || a.stopped {
+		return
+	}
+	var again []proto.Input
+	for _, j := range joined {
+		if j.steps == a.steps {
+			again = append(again, j.in)
+			a.queueBytes += inputSize(j.in)
+		}
+	}
+	a.queue = append(again, a.queue...)
 }

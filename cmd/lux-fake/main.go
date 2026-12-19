@@ -5,6 +5,8 @@
 //	lux-fake [--no-mcp-http]                   ACP (JSON-RPC over stdio);
 //	                                           --no-mcp-http: without the
 //	                                           HTTP MCP capability
+//	lux-fake acp --agy                         ACP as the Antigravity CLI
+//	                                           speaks it (agy.go)
 //	lux-fake -p --input-format stream-json …   Claude Code's stream-json
 //	lux-fake app-server                        Codex's app-server
 //	lux-fake plain                             a line-oriented generic workload
@@ -245,13 +247,18 @@ func (a *agent) say(s string) {
 
 // startTurn marks a turn running and returns its cancel channel, or false
 // if one is already running.
-func (a *agent) startTurn() (chan struct{}, bool) {
+func (a *agent) startTurn() (chan struct{}, bool) { return a.startTurnThen(func() {}) }
+
+// startTurnThen is startTurn, calling then under the same lock if the turn
+// starts.
+func (a *agent) startTurnThen(then func()) (chan struct{}, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.cancel != nil {
 		return nil, false
 	}
 	a.cancel = make(chan struct{})
+	then()
 	return a.cancel, true
 }
 
@@ -551,13 +558,15 @@ type rpcMsg struct {
 func acp() {
 	a := newAgent()
 	oc := &opencodeServer{a: a}
+	ag := &agyMode{on: slices.Contains(os.Args, "--agy")}
 	var pmu sync.Mutex
 	pending := map[string]chan json.RawMessage{}
 	nextID := 0
 	rpc := func(v map[string]any) { v["jsonrpc"] = "2.0"; a.send(v) }
 	update := func(kind, text string) {
-		rpc(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": a.session,
-			"update": map[string]any{"sessionUpdate": kind, "content": map[string]string{"type": "text", "text": text}}}})
+		u := map[string]any{"sessionUpdate": kind, "content": map[string]string{"type": "text", "text": text}}
+		ag.tag(u)
+		rpc(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": a.session, "update": u}})
 	}
 	a.emit = func(s string) {
 		for len(s) > 4 {
@@ -600,6 +609,10 @@ func acp() {
 	// in_progress update naming the command, then completed (or failed)
 	// with its output (opencode-acp-legacy-1).
 	a.shell = func(c shellCall) {
+		if ag.on {
+			ag.shell(rpc, a.session, c)
+			return
+		}
 		up := func(u map[string]any) {
 			u["toolCallId"] = c.ID
 			rpc(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": a.session, "update": u}})
@@ -631,17 +644,31 @@ func acp() {
 	a.readAll = func(ps []prompt) {
 		if len(ps) > 0 {
 			oc.step(ps[len(ps)-1].id)
+			// agy: a new model step reads them.
+			ag.step(func(text string) { update("agent_thought_chunk", text) })
+		}
+	}
+	if ag.on {
+		// agy keeps the steers a cancelled turn never read in its
+		// conversation, and runs none of them.
+		a.dropped = func(ps []prompt) {
+			for _, p := range ps {
+				a.recordUser(p)
+			}
 		}
 	}
 	// runLoop runs a loop for its first prompt and any joined to it, then
 	// answers every prompt of it with the same result.
 	runLoop := func(first prompt, ids []json.RawMessage) {
-		c, ok := a.startTurn()
+		// agy: the turn's newest prompt is its first, until one joins.
+		first1 := func() { ag.last = ids[0] }
+		c, ok := a.startTurnThen(first1)
 		for !ok {
 			// A loop is ending; the prompt starts the next one.
 			time.Sleep(20 * time.Millisecond)
-			c, ok = a.startTurn()
+			c, ok = a.startTurnThen(first1)
 		}
+		ag.step(func(text string) { update("agent_thought_chunk", text) })
 		oc.status(true)
 		stop := "end_turn"
 		if a.runTurn(first, c) {
@@ -650,6 +677,10 @@ func acp() {
 		a.mu.Lock()
 		ids = append(ids, waiters...)
 		waiters = nil
+		if ag.on {
+			// agy answered the others as each newer one joined.
+			ids = []json.RawMessage{ag.last}
+		}
 		a.mu.Unlock()
 		oc.status(false)
 		for _, id := range ids {
@@ -718,6 +749,17 @@ func acp() {
 		case "session/prompt":
 			pr := promptOf(p.Prompt, oc.messageID())
 			oc.stored(pr)
+			if ag.on {
+				// agy answers the turn's newest prompt so far end_turn
+				// at once, and this one when the turn ends.
+				var prev json.RawMessage
+				if a.join(pr, func() { prev = ag.joined(m.ID) }) {
+					reply(prev, map[string]any{"stopReason": "end_turn"})
+					continue
+				}
+				go runLoop(pr, []json.RawMessage{m.ID})
+				continue
+			}
 			if a.join(pr, func() { waiters = append(waiters, m.ID) }) {
 				continue
 			}

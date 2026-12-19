@@ -1,0 +1,494 @@
+package adapter
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/marcioapm/lux/internal/proto"
+)
+
+// The agy adapter's own behaviour, against a scripted agent sending what
+// agy 1.6.1 sends (docs/agent-protocols.md, "Antigravity CLI (agy)";
+// testdata/agy-1.6.1-*.ndjson are recorded runs).
+
+const agySession = "0ad662cf-13da-489f-809d-a7817306436d"
+
+// agyInit is agy 1.6.1's initialize result, trimmed to what lux reads.
+const agyInit = `{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},` +
+	`"mcpCapabilities":{"http":true},"_meta":{"antigravity":{"turnUsage":true}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.1"}}`
+
+// agySink is eventSink keeping streamed chunks as events too.
+type agySink struct{ eventSink }
+
+func (s *agySink) Stream(typ, _, text string, wrap func(string) any) { s.Event(typ, wrap(text)) }
+
+// agyStarted runs the agy adapter with a first prompt through initialize,
+// session/new and that prompt's session/prompt, whose id it returns.
+func agyStarted(t *testing.T, cfg proto.ShimConfig) (*Agy, *agentWire, *agySink, string) {
+	t.Helper()
+	g, sink := NewAgy(), &agySink{}
+	w := startWireSink(t, g, cfg, sink)
+	id, _ := w.next("initialize")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + agyInit + `}`)
+	id, _ = w.next("session/new")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":{"sessionId":"` + agySession + `"}}`)
+	id, _ = w.next("session/prompt")
+	sink.wait(t, "accepted prompt")
+	return g, w, sink, id
+}
+
+func agyUpdate(u string) string {
+	return `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + agySession + `","update":` + u + `}}`
+}
+
+// agyToolCall is the start of agy's run_command tool call: a model step.
+func agyToolCall(id, command string) string {
+	return agyUpdate(`{"sessionUpdate":"tool_call","toolCallId":"` + id + `","name":"run_command","status":"in_progress","kind":"execute","title":"` + command + `","rawInput":{"CommandLine":"` + command + `"}}`)
+}
+
+func agyChunk(kind, step, text string) string {
+	return agyUpdate(`{"sessionUpdate":"` + kind + `","content":{"type":"text","text":"` + text + `"},"messageId":"` + step + `"}`)
+}
+
+const agyUsage = `"usage":{"inputTokens":2191,"outputTokens":232,"cachedReadTokens":20680,"cachedWriteTokens":0,"thoughtTokens":119,"totalTokens":23103}`
+
+// waitEvent polls until the sink has an event with want in it: the adapter
+// has read the agent's updates up to it.
+func (s *eventSink) waitEvent(t *testing.T, want string) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); !strings.Contains(s.all(), want); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("no %q in events:\n%s", want, s.all())
+		}
+	}
+}
+
+// turnEnds are the sink's acp.turn_end events' data.
+func (s *eventSink) turnEnds() []string {
+	var out []string
+	for _, e := range strings.Split(s.all(), "\n") {
+		if d, ok := strings.CutPrefix(e, "acp.turn_end "); ok {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// Input sent during a turn goes at once as a second session/prompt, which
+// agy joins to the running turn: accepted as read at the next step, with no
+// receipt. agy answers the first prompt end_turn as soon as the second
+// comes, and the second when the turn ends: one turn end, carrying the
+// second's stop reason and usage, then idle.
+func TestAgySteerJoinsTheRunningTurn(t *testing.T) {
+	g, w, sink, first := agyStarted(t, proto.ShimConfig{Prompt: "sleep then FIRST"})
+	w.send(agyToolCall("tc1", "sleep 10; echo slept"))
+	g.Deliver(proto.Input{RequestID: "s1", Text: "append BANANA"})
+	steer, p := w.next("session/prompt")
+	if !strings.Contains(string(p["prompt"]), "append BANANA") {
+		t.Fatalf("steer prompt %s", p["prompt"])
+	}
+	sink.wait(t, "accepted s1 next_step receipt=false")
+	// agy's answers: the superseded prompt at once (with the usage so far),
+	// the newest at the turn's end.
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"inputTokens":10993,"outputTokens":297,"totalTokens":11290}},"id":` + first + `}`)
+	w.none()
+	if l := sink.lines(); slices.Contains(l, "turn_end") || l[len(l)-1] == "idle" {
+		t.Fatalf("the turn ended with a prompt of it unanswered: %q", sink.lines())
+	}
+	w.send(agyChunk("agent_message_chunk", "step-7", "FIRST BANANA"))
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn",` + agyUsage + `},"id":` + steer + `}`)
+	sink.waitLast(t, "idle")
+	ends := sink.turnEnds()
+	if len(ends) != 1 || !strings.Contains(ends[0], `"totalTokens":23103`) {
+		t.Fatalf("turn ends %q", ends)
+	}
+	w.exit()
+}
+
+// The turn's result is its newest prompt's, also when lux reads agy's
+// answers in another order: after an interrupt, agy answers the superseded
+// prompt end_turn and the newest cancelled; the turn ended cancelled.
+func TestAgyTurnEndIsTheNewestPromptsResult(t *testing.T) {
+	g, w, sink, first := agyStarted(t, proto.ShimConfig{Prompt: "sleep"})
+	w.send(agyToolCall("tc1", "sleep 20"))
+	g.Deliver(proto.Input{RequestID: "s1", Text: "remember MANGO"})
+	steer, _ := w.next("session/prompt")
+	sink.wait(t, "accepted s1")
+	// A step after the steer: it is not sent again after the interrupt.
+	w.send(agyChunk("agent_thought_chunk", "step-3", "the user wants MANGO remembered"))
+	sink.waitEvent(t, "acp.agent_thought_chunk")
+	if err := g.Interrupt(); err != nil {
+		t.Fatal(err)
+	}
+	w.next("session/cancel")
+	// The newest prompt's answer first, then the superseded one's.
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"cancelled"},"id":` + steer + `}`)
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn",` + agyUsage + `},"id":` + first + `}`)
+	sink.waitLast(t, "idle")
+	if ends := sink.turnEnds(); len(ends) != 1 || ends[0] != `{"stopReason":"cancelled"}` {
+		t.Fatalf("turn ends %q", ends)
+	}
+	w.exit()
+}
+
+// "Interrupt now": a steer sent while a tool runs, then an interrupt before
+// agy began another model step. agy keeps the steer in the conversation
+// unread and runs nothing; lux sends it again as the next turn, under its
+// request id, accepted once and never failed.
+func TestAgyInterruptCarriesAnUnreadSteer(t *testing.T) {
+	g, w, sink, first := agyStarted(t, proto.ShimConfig{Prompt: "sleep 20"})
+	w.send(agyChunk("agent_thought_chunk", "step-1", "I will run it"))
+	w.send(agyToolCall("tc1", "sleep 20 && echo FIRST"))
+	sink.waitEvent(t, `"toolCallId":"tc1"`)
+	g.Deliver(proto.Input{RequestID: "carry-1", Text: "just run echo STEER"})
+	steer, _ := w.next("session/prompt")
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn",` + agyUsage + `},"id":` + first + `}`)
+	g.Deliver(proto.Input{RequestID: "interrupt-1", Interrupt: true})
+	w.next("session/cancel")
+	w.send(agyUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"tc1","status":"failed"}`))
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"cancelled"},"id":` + steer + `}`)
+	again, p := w.next("session/prompt")
+	if !strings.Contains(string(p["prompt"]), "just run echo STEER") {
+		t.Fatalf("sent again: %s", p["prompt"])
+	}
+	w.send(agyToolCall("tc2", "echo STEER"))
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn",` + agyUsage + `},"id":` + again + `}`)
+	sink.waitLast(t, "idle")
+	w.exit()
+	l := sink.lines()
+	n := 0
+	for _, x := range l {
+		if strings.HasPrefix(x, "accepted carry-1 ") {
+			n++
+		}
+		if strings.HasPrefix(x, "failed") {
+			t.Fatalf("failed: %q", l)
+		}
+	}
+	if n != 1 || len(sink.turnEnds()) != 2 {
+		t.Fatalf("carried: %q", l)
+	}
+}
+
+// A steer a model step may have read (one began after it was sent) is not
+// sent again after an interrupt: agy has no receipt, and sending it twice
+// would run it twice.
+func TestAgyInterruptDoesNotResendASteerAStepMayHaveRead(t *testing.T) {
+	g, w, sink, first := agyStarted(t, proto.ShimConfig{Prompt: "sleep"})
+	w.send(agyToolCall("tc1", "sleep 5"))
+	sink.waitEvent(t, `"toolCallId":"tc1"`)
+	g.Deliver(proto.Input{RequestID: "s1", Text: "also echo X"})
+	steer, _ := w.next("session/prompt")
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":` + first + `}`)
+	// The step after the tool: it had the steer in context.
+	w.send(agyChunk("agent_thought_chunk", "step-4", "the user also wants X"))
+	sink.waitEvent(t, "acp.agent_thought_chunk")
+	g.Deliver(proto.Input{RequestID: "int", Interrupt: true})
+	w.next("session/cancel")
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"cancelled"},"id":` + steer + `}`)
+	sink.waitLast(t, "idle")
+	w.none()
+	w.exit()
+}
+
+// Input that comes while the turn's last prompt has been answered and its
+// end not yet handled starts the next turn: it is not sent as a steer into
+// a turn agy has ended.
+func TestAgyInputAsTheTurnEndsStartsTheNextTurn(t *testing.T) {
+	g, w, sink, first := agyStarted(t, proto.ShimConfig{Prompt: "hi"})
+	g.mu.Lock()
+	g.inflight = 0 // the answer read, endTurn not yet run
+	g.mu.Unlock()
+	g.Deliver(proto.Input{RequestID: "late", Text: "next"})
+	w.none()
+	g.mu.Lock()
+	g.inflight = 1
+	g.mu.Unlock()
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":` + first + `}`)
+	id, _ := w.next("session/prompt")
+	sink.wait(t, "accepted late next_step")
+	w.send(`{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":` + id + `}`)
+	sink.waitLast(t, "idle")
+	if len(sink.turnEnds()) != 2 {
+		t.Fatalf("%q", sink.lines())
+	}
+	w.exit()
+}
+
+// agy stores session/new's mcpServers, header values included, in its
+// conversation (on the state volume): the adapter sends none there, and
+// gives them as an agy plugin's mcp_config.json on the secrets tmpfs.
+func TestAgyMCPServersGoInAFileNotSessionNew(t *testing.T) {
+	cfg := mcpConfig("agy", "acp")
+	g := NewAgy()
+	argv, err := g.Command(cfg)
+	if err != nil || !slices.Equal(argv, []string{"agy", "acp"}) {
+		t.Fatalf("argv %q %v", argv, err)
+	}
+	files := g.CredentialFiles(cfg, nil, "/home/agent")
+	conf := files["/home/agent/.gemini/config/plugins/lux-mcp/mcp_config.json"]
+	var got struct {
+		MCPServers map[string]struct {
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(conf, &got); err != nil {
+		t.Fatalf("%v: %q", err, files)
+	}
+	if s := got.MCPServers["tools"]; s.URL != "http://10.0.0.5:8080/mcp" || s.Headers["Authorization"] != mcpToken || got.MCPServers["open"].URL != "https://open.example/mcp" {
+		t.Fatalf("config %s", conf)
+	}
+	if m := files["/home/agent/.gemini/config/plugins/lux-mcp/plugin.json"]; !strings.Contains(string(m), `"name":"lux-mcp"`) || len(files) != 2 {
+		t.Fatalf("files %q", files)
+	}
+	if g.CredentialFiles(proto.ShimConfig{}, nil, "/home/agent") != nil {
+		t.Fatal("files without MCP servers")
+	}
+
+	w := startWireSink(t, g, cfg, &eventSink{})
+	id, _ := w.next("initialize")
+	w.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + agyInit + `}`)
+	_, p := w.next("session/new")
+	if string(p["mcpServers"]) != "[]" {
+		t.Fatalf("session/new mcpServers %s", p["mcpServers"])
+	}
+}
+
+// agy asks permission for run_command and MCP tools with request ids that
+// are strings; lux allows once, answering under the same id.
+func TestAgyPermissionAllowedOnce(t *testing.T) {
+	_, w, sink, _ := agyStarted(t, proto.ShimConfig{Prompt: "run it"})
+	w.send(`{"jsonrpc":"2.0","method":"session/request_permission","params":{"sessionId":"` + agySession + `","toolCall":{"toolCallId":"tc1","name":"run_command","status":"pending","kind":"execute"},` +
+		`"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]},"id":"1"}`)
+	select {
+	case m := <-w.sent:
+		if string(m["id"]) != `"1"` || !strings.Contains(string(m["result"]), `"optionId":"allow"`) {
+			t.Fatalf("answer %s %s", m["id"], m["result"])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer")
+	}
+	for end := time.Now().Add(5 * time.Second); !strings.Contains(sink.all(), `acp.permission`); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("events %s", sink.all())
+		}
+	}
+}
+
+// agyReplay drives the agy adapter with a recorded agy 1.6.1 run
+// (testdata/agy-1.6.1-<name>.ndjson: what the probe client sent, ">", and
+// what agy answered, "<"): the first prompt is the Run's; each later
+// session/prompt is delivered as a steer with the same text (request ids
+// s1, s2, …) once the adapter has read what agy sent before it; a
+// session/cancel is an interrupt. agy's lines are sent as recorded (lux
+// numbers its requests as the probe did). It stops at the first line the
+// probe sent after the cancel, and returns the sink.
+func agyReplay(t *testing.T, name string) (*agySink, *agentWire) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "agy-1.6.1-"+name+".ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type line struct {
+		Dir string `json:"dir"`
+		Msg struct {
+			Method string `json:"method"`
+			Params struct {
+				Prompt []struct {
+					Text string `json:"text"`
+				} `json:"prompt"`
+			} `json:"params"`
+		} `json:"msg"`
+	}
+	var g *Agy
+	var w *agentWire
+	var sink *agySink
+	sent, prompts, cancelled := 0, 0, false
+	for _, raw := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var l line
+		if err := json.Unmarshal([]byte(raw), &l); err != nil {
+			t.Fatal(err)
+		}
+		if l.Dir == "<" {
+			var m map[string]json.RawMessage
+			_ = json.Unmarshal([]byte(raw), &m)
+			if _, ok := m["msg"]; ok {
+				w.send(string(m["msg"]))
+			}
+			if bytes.Contains(m["msg"], []byte(`"method":"session/update"`)) {
+				sent++
+			}
+			if bytes.Contains(m["msg"], []byte(`"method":"session/request_permission"`)) {
+				// lux's answer: allowed once.
+				select {
+				case a := <-w.sent:
+					if !bytes.Contains(a["result"], []byte(`"optionId":"allow"`)) {
+						t.Fatalf("permission answered %s", a["result"])
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("permission not answered")
+				}
+				sent++ // its acp.permission event
+			}
+			continue
+		}
+		if cancelled {
+			break
+		}
+		switch l.Msg.Method {
+		case "initialize":
+			g, sink = NewAgy(), &agySink{}
+			w = startWireSink(t, g, proto.ShimConfig{Prompt: "replayed"}, sink)
+			w.next("initialize")
+		case "session/new":
+			w.next("session/new")
+		case "session/prompt":
+			prompts++
+			if prompts > 1 {
+				// Every update agy sent so far is an event (or a chunk).
+				for end := time.Now().Add(5 * time.Second); strings.Count(sink.all(), "\n")+1 < sent; time.Sleep(5 * time.Millisecond) {
+					if time.Now().After(end) {
+						t.Fatalf("%d of %d updates read", strings.Count(sink.all(), "\n")+1, sent)
+					}
+				}
+				g.Deliver(proto.Input{RequestID: fmt.Sprintf("s%d", prompts-1), Text: l.Msg.Params.Prompt[0].Text})
+			}
+			w.next("session/prompt")
+		case "session/cancel":
+			if err := g.Interrupt(); err != nil {
+				t.Fatal(err)
+			}
+			w.next("session/cancel")
+			cancelled = true
+		}
+	}
+	return sink, w
+}
+
+// agy 1.6.1, a steer sent while its run_command (sleep 10) runs: joined to
+// the turn and read at the step after the tool (the reply is "FIRST
+// BANANA"). agy answered the first prompt at once; lux reports one turn
+// end, with the turn's usage (the second answer's), and idle after it.
+func TestAgyReplaySteer(t *testing.T) {
+	sink, w := agyReplay(t, "steer")
+	sink.waitLast(t, "idle")
+	w.exit()
+	ends := sink.turnEnds()
+	if len(ends) != 1 || !strings.Contains(ends[0], `"totalTokens":23103`) || !strings.Contains(ends[0], `"stopReason":"end_turn"`) {
+		t.Fatalf("turn ends %q", ends)
+	}
+	want := []string{"accepted prompt next_step receipt=false", "accepted s1 next_step receipt=false", "turn_end", "idle"}
+	got := slices.DeleteFunc(sink.lines(), func(l string) bool { return l == "busy" })
+	if !slices.Equal(got[len(got)-4:], want) {
+		t.Fatalf("got %q", sink.lines())
+	}
+}
+
+// agy 1.6.1, two steers sent while its run_command (sleep 20) runs, then
+// an interrupt before any step after them: agy ended the turn cancelled
+// (its last prompt's answer) and ran neither. lux reports one cancelled
+// turn end, and sends both steers again, in order, as the next turn: the
+// first starts it, the second joins it.
+func TestAgyReplaySteerCancel(t *testing.T) {
+	sink, w := agyReplay(t, "steer-cancel")
+	for _, want := range []string{"remember the word MANGO.", "remember the word LEMON too."} {
+		_, p := w.next("session/prompt")
+		if !strings.Contains(strings.ToLower(string(p["prompt"])), strings.ToLower(want)) {
+			t.Fatalf("sent again %s, want %q", p["prompt"], want)
+		}
+	}
+	if ends := sink.turnEnds(); len(ends) != 1 || ends[0] != `{"stopReason":"cancelled"}` {
+		t.Fatalf("turn ends %q", ends)
+	}
+	// Busy throughout: the steers sent again keep the Run working.
+	l := sink.lines()
+	end := slices.Index(l, "turn_end")
+	if slices.ContainsFunc(l, func(x string) bool { return strings.HasPrefix(x, "failed") }) || slices.Contains(l[end:], "idle") {
+		t.Fatalf("%q", l)
+	}
+}
+
+// fakeAgy runs `lux-fake acp --agy` (lux-fake speaking as agy 1.6.1) under
+// the agy adapter, with a first prompt.
+func fakeAgy(t *testing.T, prompt string) (*Agy, *agySink, func()) {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "lux-fake")
+	if out, err := exec.Command("go", "build", "-o", bin, "github.com/marcioapm/lux/cmd/lux-fake").CombinedOutput(); err != nil {
+		t.Fatalf("build lux-fake: %v\n%s", err, out)
+	}
+	g, sink := NewAgy(), &agySink{}
+	cfg := proto.ShimConfig{Command: []string{bin, "acp", "--agy"}, Workdir: t.TempDir(), Prompt: prompt}
+	argv, _ := g.Command(cfg)
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdin, _ := cmd.StdinPipe()
+	stdout, _ := cmd.StdoutPipe()
+	stderr, _ := cmd.StderrPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		_ = g.Run(t.Context(), &Process{Cmd: cmd, Stdin: stdin, Stdout: stdout, Stderr: stderr}, cfg, sink)
+	}()
+	stop := func() {
+		_ = g.Stop()
+		await(t, ran, "the adapter's return")
+		_ = cmd.Wait()
+	}
+	return g, sink, stop
+}
+
+// Through lux-fake's agy variant: a steer during a shell tool runs in the
+// same turn, after the tool, and the turn ends once.
+func TestLuxFakeAgySteer(t *testing.T) {
+	g, sink, stop := fakeAgy(t, "sh sleep 1 && echo FIRST\nsh echo SECOND")
+	sink.waitEvent(t, `"CommandLine":"sleep 1 \u0026\u0026 echo FIRST"`)
+	g.Deliver(proto.Input{RequestID: "mid-1", Text: "sh echo STEER"})
+	sink.waitEvent(t, `"CommandLine":"echo STEER"`)
+	sink.waitLast(t, "idle")
+	stop()
+	ev := sink.all()
+	if first, steer, second := strings.Index(ev, `"title":"sleep 1`), strings.Index(ev, `"title":"echo STEER"`), strings.Index(ev, `"title":"echo SECOND"`); !(first < steer && steer < second) {
+		t.Fatalf("order: %s", ev)
+	}
+	if n := len(sink.turnEnds()); n != 1 {
+		t.Fatalf("%d turn ends: %q", n, sink.lines())
+	}
+	if !sink.has("accepted mid-1 next_step receipt=false") {
+		t.Fatalf("%q", sink.lines())
+	}
+}
+
+// Through lux-fake's agy variant: a steer, then an interrupt while the tool
+// still runs. The interrupted turn ends cancelled; the steer runs as the
+// next turn, once.
+func TestLuxFakeAgyInterruptCarriesTheSteer(t *testing.T) {
+	g, sink, stop := fakeAgy(t, "sh sleep 30 && echo FIRST")
+	sink.waitEvent(t, `"CommandLine":"sleep 30`)
+	g.Deliver(proto.Input{RequestID: "carry-1", Text: "sh echo STEER"})
+	sink.wait(t, "accepted carry-1")
+	g.Deliver(proto.Input{RequestID: "int", Interrupt: true})
+	sink.waitEvent(t, `"CommandLine":"echo STEER"`)
+	sink.waitLast(t, "idle")
+	stop()
+	ends := sink.turnEnds()
+	if len(ends) != 2 || !strings.Contains(ends[0], `"cancelled"`) || strings.Count(sink.all(), `"title":"echo STEER"`) != 2 {
+		t.Fatalf("turn ends %q; events:\n%s", ends, sink.all())
+	}
+	if slices.ContainsFunc(sink.lines(), func(l string) bool { return strings.HasPrefix(l, "failed") }) {
+		t.Fatalf("%q", sink.lines())
+	}
+}
