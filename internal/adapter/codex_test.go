@@ -576,8 +576,7 @@ func TestCodexResumeFallbackRolloutNotYetWritten(t *testing.T) {
 // and "accept" runs the command). A request lux cannot answer unattended
 // gets an error, never an answer of another request's shape.
 func TestCodexApprovalAnswers(t *testing.T) {
-	c, w, _ := cxHandshake(t, "", proto.ShimConfig{})
-	_ = c
+	_, w, _ := cxHandshake(t, "", proto.ShimConfig{})
 	cases := []struct{ method, params, want string }{
 		{"item/commandExecution/requestApproval", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"exec-1","command":"touch made.txt","availableDecisions":["accept","decline"]}`,
 			`{"result":{"decision":"accept"}}`},
@@ -665,7 +664,7 @@ func TestCodex0_179SteerReadWhileTheToolRuns(t *testing.T) {
 			log.wait(t, "consumed steer-1")
 		}
 	}
-	log.wait(t, "relay codex.turn/completed "+"01a28eef-934f-7ac2-835b-cfe52a0f9959")
+	log.wait(t, "relay codex.turn/completed 01a28eef-934f-7ac2-835b-cfe52a0f9959")
 	w.exit()
 	got := slices.DeleteFunc(log.lines(), func(l string) bool { return strings.HasPrefix(l, "relay ") || strings.HasPrefix(l, "stdout ") })
 	want := []string{"idle", "busy", "accepted prompt next_step receipt=true", "consumed prompt",
