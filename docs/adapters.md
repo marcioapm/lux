@@ -67,7 +67,7 @@ was accepted as records of their own, each at most once per request id
 | `claude-code` | `next_step` | yes | `command_lifecycle` `queued` | `command_lifecycle` `started` | `refused` (`claude: the message was refused`); `cancelled`/`discarded` while the Run stops (`the Run stopped before the agent read it`); `cancelled`/`discarded` a 4th time on a live Run, after 3 resends (`claude: the message was cancelled 4 times by interrupts`); a failed write |
 | `codex` | `next_step` | from Codex 0.155 | `turn/start` or `turn/steer` result | `item/started` of the `userMessage` whose `clientId` is the request id | a `turn/steer` refusal other than a stale turn; the Run stopping before it was read |
 | `opencode` | `next_step` | yes, with OpenCode's server up | the steer stored (`prompt_async` 204), or a second `session/prompt` written | the first assistant `message.updated` whose `parentID` is the message id of this steer or of a later one lux sent | the Run stopping before it was read; a failed write; stored and not seen read when its loop ended normally (uncertain: never sent again); OpenCode idle for 2 minutes with it unread after sending it again past an interrupt, or never storing it |
-| `agy` | `next_step` | no | its `session/prompt` written | — | a failed write; agy refusing it |
+| `agy` | `next_step` | no | its `session/prompt` written | — | a failed write |
 | `acp` | `next_turn` | no | its `session/prompt` written | — | a failed write |
 | `generic` | `next_step` | no | written to stdin | — | a failed write |
 
@@ -225,6 +225,7 @@ what agy does differently from a generic ACP agent (verified against agy
   reads it (after the tool call running now, which goes on; or after the
   text step running now). There is no receipt (`lands: next_step`,
   `receipt: false`): nothing agy sends says when a model step read it.
+  lux sends agy's prompts one at a time, in the order the inputs came.
 - **One turn end.** agy answers a turn's earlier `session/prompt`s
   `end_turn` as soon as a newer one joins, and only the newest when the
   turn really ends, with the turn's stop reason (`cancelled` after an
@@ -234,7 +235,13 @@ what agy does differently from a generic ACP agent (verified against agy
   running tool's process, and keeps running. Steers it had not read stay
   in its conversation unanswered; lux sends again those that no model step
   began after (see [above](#input-accepted-and-consumed)). A steer a step
-  began after may have been read, and is not sent again.
+  began after may have been read, and is not sent again. A model step
+  begins with a message or thought chunk under a step id not seen before,
+  or with a tool call when the step before it has finished its tool call
+  (agy runs the tool, then begins the next step); a step's own tool call
+  is not a new step. Input that comes after the `session/cancel` and before
+  agy has answered it waits for the next turn (behind the interrupt's own
+  text), rather than joining the turn agy is cancelling.
 - **Stop.** As `acp`: cancel, close stdin. agy exits 0 at once, its
   conversation saved.
 - **Resume.** `session/load` replays the conversation (as `acp.*` events,

@@ -675,9 +675,12 @@ sanitized runs: `internal/adapter/testdata/agy-1.6.1-*.ndjson`.
   and only the newest when the turn ends, with the turn's stop reason and
   usage. After a `session/cancel` the newest is answered `cancelled`, the
   others having been answered `end_turn`. (verified by running, 7/7)
-- No receipt: a steer is not echoed (`user_message_chunk` comes only in a
-  `session/load` replay), and the early `end_turn` is sent when agy takes
-  the steer, before a step has read it. No `_meta` or extension method for
+- No receipt: a steer is not echoed during the running turn
+  (`user_message_chunk` comes in a `session/load` replay, and when the next
+  turn starts after a cancel: there agy echoed the last unread steer, then
+  the new prompt, `internal/adapter/testdata/agy-1.6.1-steer-cancel.ndjson`),
+  and the early `end_turn` is
+  sent when agy takes the steer, before a step has read it. No `_meta` or extension method for
   steering is advertised. (verified by running)
 - Print mode (`agy --input-format stream-json --output-format stream-json -p=`,
   input lines `{"event":"user","message":{"role":"user","content":"…"}}`)
