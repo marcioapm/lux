@@ -390,6 +390,16 @@ Captures: `internal/adapter/testdata/opencode-2.6.4-{steer,compaction,cancel}.nd
   opencode acp`, exit 1. (verified by running, 2.6.4, 4/4) `opencode --version` prints
   `opencode v2.6.4` (1.x: `1.19.6`) without reading stdin; also as `opencode acp
   --version`. (verified by running, 2.6.4 and 1.19.6)
+  On the 1.x versions in production: `opencode acp --version </dev/null` prints
+  `1.18.27` / `1.18.32` and exits 0 in ~0.65 s; `initialize` with lux's 2.x-era client
+  capabilities (`session.compaction`, `_meta["opencode/child-session-updates"]`) succeeds,
+  the unknown keys ignored (`agentInfo.version` `1.18.27` / `1.18.32`, no `_meta`
+  steering); lux's built command (`/bin/sh -c '<version switch>' opencode <bin> acp`)
+  execs `<bin> acp --port P --hostname 127.0.0.1` in place (the sh's pid, nothing else
+  left in its process group), the adapter stays in 1.x mode, its server answers lux, and
+  `session/new` returns a session ~2.6 s after the start. (verified by running, npm
+  `opencode-linux-arm64@1.18.27` sha512-6PPJ+m5k…u76PcA== and `@1.18.32`
+  sha512-SDMw716o…S6s6uEgUA==, native binaries, isolated `HOME`, 2026-12-19, 1/1 each)
 - **A private server, never the background service.** `acp` always starts `opencode
   serve --stdio --port 0` as its child (own process group, an ephemeral loopback port, a
   random Basic-auth password in its environment only, its stdin pipe the ownership lease)
