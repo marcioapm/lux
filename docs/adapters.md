@@ -155,9 +155,8 @@ Per agent:
   ended) is kept by OpenCode and read with the next `session/prompt`; lux
   sends an empty one at once when no input waits, so the Run does not go
   idle with it unread. Activity follows lux's turns only (as `acp`);
-  compactions and child sessions come over ACP (below). `steer: {lands,
-  receipt}` on the Run says `receipt: true` before the agent starts; each
-  input's accepted record says `false` on 2.x.
+  compactions and child sessions come over ACP (below). The Run's
+  `steer.receipt` still says `true` (see above).
 - **OpenCode 1.x:** the adapter adds `--port <free port> --hostname 127.0.0.1`
   to an `opencode acp` command, so OpenCode's HTTP server runs in the same
   process, on loopback only, without credentials of its own. A steer goes
