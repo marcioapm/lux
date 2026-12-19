@@ -661,7 +661,12 @@ func acp() {
 	// answers every prompt of it with the same result.
 	runLoop := func(first prompt, ids []json.RawMessage) {
 		// agy: the turn's newest prompt is its first, until one joins.
-		first1 := func() { ag.last = ids[0] }
+		// (OpenCode's prompt_async starts a turn with no ids.)
+		first1 := func() {
+			if ag.on && len(ids) > 0 {
+				ag.last = ids[0]
+			}
+		}
 		c, ok := a.startTurnThen(first1)
 		for !ok {
 			// A loop is ending; the prompt starts the next one.
