@@ -144,10 +144,7 @@ func (s *registryScope) blobTarget(loc string) *url.URL {
 	}
 	host := strings.ToLower(u.Hostname())
 	for _, infix := range []string{".s3.dualstack.", ".s3."} {
-		if bucket, ok := strings.CutSuffix(host, infix+s.region+".amazonaws.com"); ok {
-			if !registryBucketRe.MatchString(bucket) {
-				return nil
-			}
+		if bucket, ok := strings.CutSuffix(host, infix+s.region+".amazonaws.com"); ok && registryBucketRe.MatchString(bucket) {
 			return u
 		}
 	}

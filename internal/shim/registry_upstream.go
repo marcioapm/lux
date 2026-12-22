@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 )
@@ -46,7 +48,7 @@ func pickHeaders(from http.Header, names []string) http.Header {
 	h := http.Header{}
 	for _, k := range names {
 		if vs := from[k]; len(vs) > 0 {
-			h[k] = append([]string(nil), vs...)
+			h[k] = slices.Clone(vs)
 		}
 	}
 	if h["User-Agent"] == nil {
@@ -63,10 +65,9 @@ type registryFlight struct {
 	action registryAction
 	from   string // a mount's source, relative to the prefix
 
-	in     *http.Request
+	in     *http.Request           // its context is the flight's
+	cancel context.CancelCauseFunc // of that context
 	rc     *http.ResponseController
-	ctx    context.Context
-	cancel context.CancelCauseFunc
 	// watch fires when no body, in either direction, has moved for a while.
 	watch *time.Timer
 
@@ -74,16 +75,6 @@ type registryFlight struct {
 	started  bool // the response header is out
 	complete bool // and its whole body
 	ended    bool
-}
-
-// newRegistryFlight must be called with p.mu held.
-func newRegistryFlight(p *registryProxy, w http.ResponseWriter, r *http.Request, route registryRoute, action registryAction, from string) *registryFlight {
-	f := &registryFlight{p: p, scope: p.scope, route: route, action: action, from: from, rc: http.NewResponseController(w)}
-	f.ctx, f.cancel = context.WithCancelCause(r.Context())
-	f.in = r.WithContext(f.ctx) // answerCloses looks for an abort there
-	f.watch = time.AfterFunc(p.stall, func() { f.abort(errRegistryStalled) })
-	f.watch.Stop()
-	return f
 }
 
 func (f *registryFlight) allowedBy(s *registryScope) bool {
@@ -114,7 +105,7 @@ func (f *registryFlight) abort(cause error) {
 func (f *registryFlight) start() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.started = f.ctx.Err() == nil
+	f.started = f.in.Context().Err() == nil
 	return f.started
 }
 
@@ -127,7 +118,7 @@ func (f *registryFlight) finish() {
 		// The transport may still be reading it; the connection closes.
 		_ = f.rc.SetReadDeadline(time.Unix(1, 0))
 	}
-	if f.complete && f.ctx.Err() != nil {
+	if f.complete && f.in.Context().Err() != nil {
 		// An abort that came too late: the connection may be used again.
 		_ = f.rc.SetWriteDeadline(time.Time{})
 	}
@@ -180,7 +171,7 @@ func (f *registryFlight) forward(w http.ResponseWriter, query string) {
 	if f.in.Method != http.MethodGet && f.in.Method != http.MethodHead && f.in.ContentLength != 0 {
 		out.Body, out.ContentLength = &registryBody{f.in.Body, f}, f.in.ContentLength
 	}
-	res, err := f.p.ecr.RoundTrip(out.WithContext(f.ctx))
+	res, err := f.p.ecr.RoundTrip(out.WithContext(f.in.Context()))
 	if err != nil {
 		f.fail(w, "registry", err)
 		return
@@ -228,7 +219,7 @@ func (f *registryFlight) followBlob(w http.ResponseWriter, redirect *http.Respon
 	}
 	redirect.Body.Close()
 	out := &http.Request{Method: f.in.Method, URL: target, Host: target.Host, Header: pickHeaders(f.in.Header, blobRequestHeaders)}
-	res, err := f.p.s3.RoundTrip(out.WithContext(f.ctx))
+	res, err := f.p.s3.RoundTrip(out.WithContext(f.in.Context()))
 	if err != nil {
 		f.fail(w, "registry storage", err)
 		return
@@ -260,15 +251,16 @@ func (f *registryFlight) responseHeaders(from http.Header) http.Header {
 	return h
 }
 
+// registryBuffers holds copy buffers of response bodies.
+var registryBuffers = sync.Pool{New: func() any { b := make([]byte, 256<<10); return &b }}
+
 // stream answers with res, each read passed on as it comes.
 func (f *registryFlight) stream(w http.ResponseWriter, res *http.Response, h http.Header) {
 	if !f.start() {
-		f.fail(w, "registry", context.Cause(f.ctx))
+		f.fail(w, "registry", context.Cause(f.in.Context()))
 		return
 	}
-	for k, vs := range h {
-		w.Header()[k] = vs
-	}
+	maps.Copy(w.Header(), h)
 	if answerCloses(f.in) {
 		w.Header().Set("Connection", "close")
 	}
@@ -307,13 +299,11 @@ const maxRegistryErrorBody = 64 << 10
 func (f *registryFlight) passError(w http.ResponseWriter, res *http.Response) {
 	f.watch.Reset(f.p.stall)
 	b, err := io.ReadAll(io.LimitReader(res.Body, maxRegistryErrorBody))
-	if err != nil && f.ctx.Err() != nil {
+	if err != nil && f.in.Context().Err() != nil {
 		f.fail(w, "registry", err)
 		return
 	}
-	for k, vs := range f.responseHeaders(res.Header) {
-		w.Header()[k] = vs
-	}
+	maps.Copy(w.Header(), f.responseHeaders(res.Header))
 	var e ociErrors
 	if json.Unmarshal(b, &e) != nil || len(e.Errors) == 0 {
 		registryError(w, f.in, res.StatusCode, ociCode(res.StatusCode), "the registry answered "+http.StatusText(res.StatusCode))
@@ -338,7 +328,7 @@ func (f *registryFlight) badGateway(w http.ResponseWriter, msg string) {
 
 // fail answers a request that got no response from what.
 func (f *registryFlight) fail(w http.ResponseWriter, what string, err error) {
-	switch cause := context.Cause(f.ctx); {
+	switch cause := context.Cause(f.in.Context()); {
 	case errors.Is(cause, errRegistryRescoped):
 		registryError(w, f.in, http.StatusForbidden, ociDenied, cause.Error())
 	case errors.Is(cause, errRegistryStalled):

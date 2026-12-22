@@ -2,9 +2,11 @@ package shim
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -169,12 +171,7 @@ func (p *registryProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	methods := registryMethods[route.kind]
 	action, ok := methods[r.Method]
 	if !ok {
-		allow := make([]string, 0, len(methods))
-		for m := range methods {
-			allow = append(allow, m)
-		}
-		slices.Sort(allow)
-		allowMethod(w, r, allow...)
+		allowMethod(w, r, slices.Sorted(maps.Keys(methods))...)
 		return
 	}
 	var mount registryMount
@@ -188,10 +185,10 @@ func (p *registryProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	f, refusal := p.admit(w, r, route, action, mount.from)
 	switch refusal {
-	case refusedScope:
+	case http.StatusForbidden:
 		registryError(w, r, http.StatusForbidden, ociDenied, r.Method+" "+route.name+" is outside this Run's registry access")
 		return
-	case refusedBusy:
+	case http.StatusServiceUnavailable:
 		registryError(w, r, http.StatusServiceUnavailable, ociUnavailable, "too many registry requests at once")
 		return
 	}
@@ -202,32 +199,31 @@ func (p *registryProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.forward(w, query)
 }
 
-type registryRefusal int
-
-const (
-	admitted registryRefusal = iota
-	refusedScope
-	refusedBusy
-)
-
 // admit judges a request and records it as in flight in one step, so a
-// setScope either is what it is judged by or finds it to cancel.
-func (p *registryProxy) admit(w http.ResponseWriter, r *http.Request, route registryRoute, action registryAction, from string) (*registryFlight, registryRefusal) {
+// setScope either is what it is judged by or finds it to cancel. Without a
+// flight it returns the status to refuse the request with.
+func (p *registryProxy) admit(w http.ResponseWriter, r *http.Request, route registryRoute, action registryAction, from string) (f *registryFlight, refusal int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.scope.allows(route.name, action) {
-		return nil, refusedScope
+		return nil, http.StatusForbidden
 	}
 	if len(p.inflight) >= registryMaxInflight {
-		return nil, refusedBusy
+		return nil, http.StatusServiceUnavailable
 	}
 	// A mount reads its source; without that right it is a normal upload.
 	if from != "" && !p.scope.allows(from, registryRead) {
 		from = ""
 	}
-	f := newRegistryFlight(p, w, r, route, action, from)
+	ctx, cancel := context.WithCancelCause(r.Context())
+	f = &registryFlight{
+		p: p, scope: p.scope, route: route, action: action, from: from,
+		in: r.WithContext(ctx), cancel: cancel, rc: http.NewResponseController(w),
+	}
+	f.watch = time.AfterFunc(p.stall, func() { f.abort(errRegistryStalled) })
+	f.watch.Stop()
 	p.inflight[f] = struct{}{}
-	return f, admitted
+	return f, 0
 }
 
 // unauthorized: the registry answered 401 to s's token.
@@ -307,6 +303,3 @@ var (
 	errRegistryRescoped = errors.New("the Run's registry access changed")
 	errRegistryStalled  = errors.New("the transfer stalled")
 )
-
-// registryBuffers holds copy buffers of response bodies.
-var registryBuffers = sync.Pool{New: func() any { b := make([]byte, 256<<10); return &b }}
