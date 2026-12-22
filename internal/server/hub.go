@@ -269,6 +269,7 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 	_ = json.Unmarshal(first.Data, &hello)
 	welcome, err := s.registerHost(ctx, tok, hello)
 	if err != nil {
+		s.log.Warn("runner refused", "name", fmt.Sprintf("%+q", truncate(hello.Name, 64)), "why", truncate(err.Error(), 120))
 		ws.Close(websocket.StatusPolicyViolation, truncate(err.Error(), 120))
 		return nil
 	}

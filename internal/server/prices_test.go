@@ -408,6 +408,7 @@ func TestStaticRateLeavesProviderPeriods(t *testing.T) {
 		VALUES ('h9', 't1', 'h9', $2, 'provisioning', 'i-9', $1, 0.40, 'USD')`, at("10:00"), poolID(t, s, "lab", "t1"))
 	execSQL(t, s, ctx, `INSERT INTO host_rates (host_id, valid_from, per_hour, currency, cap_cpus, cap_memory, source)
 		VALUES ('h9', $1, 0.0832, 'USD', 2, $2, 'aws-pricing')`, at("10:00"), 8*gib)
+	ownHosts(t, s, ctx, "tok1")
 	for _, cpus := range []float64{8, 4} {
 		w, err := s.registerHost(ctx, &hostToken{ID: "tok1", TenantID: strp("t1"), PoolID: new(poolID(t, s, "lab", "t1"))}, proto.Hello{
 			Name: "h9", ProviderID: "i-9", ProtocolVersion: proto.Version, Arch: "arm64",

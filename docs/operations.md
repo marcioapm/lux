@@ -857,6 +857,46 @@ Host tokens come from `luxd admin create-host-token --tenant T [--pool P]
 [--label k=v]`. Restarting `lux-runner` does not touch running containers
 (Podman is daemonless). The new runner re-adopts them.
 
+A host's name belongs to the token that registered it: within a tenant (or
+the platform), luxd refuses a runner that says the same name with another
+token, in every state of the host but `terminated`, after which the name is
+free. Only hosts luxd launched are ever `terminated`; a static host's name
+stays its token's. The runner logs the reason, keeps its containers and keeps
+trying, but gives up its pending uploads for good: going back to the first
+token does not bring them back. Hosts that share a token are not told apart,
+so give each host its own where that matters.
+
+To give a static host a new token, start it under a new name:
+
+1. Create the new token for the same tenant and pool, repeating the old
+   token's `--label`s: they are the token's, not the host's.
+2. Drain the host (`lux hosts drain`), and wait until its Runs have ended
+   and their placements are uploaded (`uploadedAt` in `lux get -o json`). A
+   placement that was lost or never started, or whose snapshot failed
+   (`snapshot.failed`), may never get one: do not wait for it.
+3. Stop `lux-runner`, and start it with the new token **and a new `--name`**
+   (`LUX_HOST_TOKEN` and `LUX_HOST_NAME` in `/etc/lux/runner.env` on a host
+   the bootstrap script set up).
+
+To luxd it is then a new host, not drained, with the pool's default prices.
+The old name stays with the old token and shows as lost once its lease runs
+out. A tenant at its host quota has the new name refused until then; the
+runner keeps trying and then succeeds by itself. The old token keeps working
+for the old name: no command revokes a static host's token.
+
+Where data transfer is priced, reboot the machine once the runner is stopped
+and its settings are changed: the host's own traffic is counted since boot,
+and the new host would be charged for all of it again.
+
+Do not skip the wait. Under its new name the runner reads the same
+`--data-dir`, but luxd takes nothing for the old host's placements from it:
+the runner stops a container that still runs, and gives up a snapshot not
+yet reported and an upload not yet finished, for good.
+
+**Upgrading**: a runner whose token was changed under the same name before
+this release is refused. Start it with its first token, the one that
+registered the name, or under a new name as above.
+
 ### Disk pressure
 
 Disk limits are measured, not filesystem quotas, and a Run may stay over
