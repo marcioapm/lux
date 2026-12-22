@@ -70,7 +70,6 @@ func newRegistryProxy(red *Redactor) *registryProxy {
 		stall:    registryStall,
 		inflight: map[*registryFlight]struct{}{},
 	}
-	p.ecr.ForceAttemptHTTP2 = true
 	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 30 * time.Second}
 	return p
 }

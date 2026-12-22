@@ -342,6 +342,29 @@ func TestRegistryProxyMount(t *testing.T) {
 	}
 }
 
+// Over HTTP/2 all uploads would share one TCP connection.
+func TestRegistryProxyUploadsHaveTheirOwnConnections(t *testing.T) {
+	f := newRegistryFakes(t)
+	for range 2 {
+		body, done := f.openPatch("team/app")
+		io.WriteString(body, "hello")
+		defer func() {
+			body.Close()
+			if a := await(t, "answer", done); a.status != 201 {
+				t.Errorf("%v", a)
+			}
+		}()
+	}
+	var ecr []*http.Request
+	for deadline := time.Now().Add(20 * time.Second); len(ecr) < 2 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		more, _ := f.seen()
+		ecr = append(ecr, more...)
+	}
+	if len(ecr) != 2 || ecr[0].ProtoMajor != 1 || ecr[0].RemoteAddr == ecr[1].RemoteAddr {
+		t.Errorf("not on two HTTP/1 connections: %v", ecr)
+	}
+}
+
 // noCredentials fails if any form of the token, or the presigned URL, is
 // in what the client was shown.
 func noCredentials(t *testing.T, what, shown string) {
@@ -917,10 +940,19 @@ type neverEnding struct{}
 
 func (neverEnding) Read(p []byte) (int, error) { return len(p), nil }
 
+// answerEarly answers with the body unread, which net/http would otherwise
+// read first.
+func answerEarly(status int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		http.NewResponseController(w).EnableFullDuplex()
+		w.WriteHeader(status)
+	}
+}
+
 // The connection outlives a request only when its body was read.
 func TestRegistryProxyEarlyAnswer(t *testing.T) {
 	f := newRegistryFakes(t)
-	f.handleECR(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(413) })
+	f.handleECR(answerEarly(413))
 	addr := strings.TrimPrefix(f.url, "http://")
 	for _, name := range []string{"team/app", "other"} {
 		for _, chunked := range []bool{false, true} {
