@@ -481,7 +481,7 @@ func (s *Server) pendingMessages(ctx context.Context, hostID string, undelivered
 					SELECT id, type, payload, host_id, `+barrier+` AS barrier
 					FROM host_messages
 					WHERE host_id = $1 AND acked_at IS NULL AND (NOT $2 OR delivered_at IS NULL)) host_messages
-				WHERE NOT (`+unsupportedSync+`)
+				WHERE NOT `+undeliverable+`
 				  AND NOT (`+registryExcluded("host_messages")+`)
 				  AND (barrier IS NULL OR id < barrier)
 				ORDER BY id LIMIT 500)
@@ -539,6 +539,19 @@ const unsupportedSync = `host_messages.type IN ('sync', 'assign')
 		ELSE '$.sync[*] ? (@.mode != "" && @.mode != "move")' END::jsonpath)
 	AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = host_messages.host_id AND 'sync-modes' = ANY(h.capabilities))`
 
+// unsupportedRegistry, for SQL on host_messages: an assignment of a Run
+// with a registry grant, queued for a host whose latest registration lacks
+// proto.CapRegistryProxy: that runner would run it without the proxy.
+const unsupportedRegistry = `host_messages.type = 'assign' AND host_messages.payload ? 'registry'
+	AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = host_messages.host_id AND 'registry-proxy' = ANY(h.capabilities))`
+
+// undeliverable: a message its host's runner, as registered now, must not get.
+const undeliverable = `(` + unsupportedSync + ` OR ` + unsupportedRegistry + `)`
+
+// registryProxyGone is why an assignment with a registry grant is refused
+// at delivery.
+const registryProxyGone = "the host's lux-runner no longer has the registry proxy"
+
 // syncModesGone is the outcome of a sync refused at delivery.
 const syncModesGone = "the host's lux-runner no longer supports sync modes"
 
@@ -551,7 +564,7 @@ type credentialedMsg struct {
 }
 
 // refuseUndeliverable settles, in place of delivering them, a host's
-// messages that must not reach its runner: unsupportedSync ones
+// messages that must not reach its runner: undeliverable ones
 // (refuseSync) and credentialed ones it cannot deliver as asked
 // (refuseUncredentialed). Both are found in one transaction, since this
 // runs on every delivery pass; each is settled in its own.
@@ -564,7 +577,7 @@ func (s *Server) refuseUndeliverable(ctx context.Context, hostID string) error {
 	var creds []credentialedMsg
 	err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT id, coalesce(run_id, '') FROM host_messages
-			WHERE host_id = $1 AND acked_at IS NULL AND `+unsupportedSync+` ORDER BY id`, hostID)
+			WHERE host_id = $1 AND acked_at IS NULL AND `+undeliverable+` ORDER BY id`, hostID)
 		if err != nil {
 			return err
 		}
@@ -603,11 +616,11 @@ func (s *Server) refuseUndeliverable(ctx context.Context, hostID string) error {
 	return s.refuseUncredentialed(ctx, hostID, creds)
 }
 
-// refuseSync settles an unsupportedSync message in place of delivering it,
+// refuseSync settles an undeliverable message in place of delivering it,
 // and acks it. A running Run's sync ends failed: a failed git.sync per
 // repository, then sync.done. An assignment's placement, not yet started,
 // is lost and its Run queued again with its sync, so that hostFit waits
-// for a host with sync modes.
+// for a host with the capability.
 func (s *Server) refuseSync(ctx context.Context, tx pgx.Tx, hostID string, id int64, runID string) error {
 	// The Run first, then its message: as a report's transaction locks them.
 	var tenantID string
@@ -618,15 +631,20 @@ func (s *Server) refuseSync(ctx context.Context, tx pgx.Tx, hostID string, id in
 	var typ string
 	var epoch int
 	var payload json.RawMessage
-	err := tx.QueryRow(ctx, `SELECT type, coalesce(epoch, 0), payload FROM host_messages
-		WHERE id = $1 AND acked_at IS NULL AND `+unsupportedSync+` FOR UPDATE`, id).Scan(&typ, &epoch, &payload)
+	var noModes bool
+	err := tx.QueryRow(ctx, `SELECT type, coalesce(epoch, 0), payload, `+unsupportedSync+` FROM host_messages
+		WHERE id = $1 AND acked_at IS NULL AND `+undeliverable+` FOR UPDATE`, id).Scan(&typ, &epoch, &payload, &noModes)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil // acked, or the host has sync modes again
+		return nil // acked, or the host has the capability again
 	}
 	if err != nil {
 		return err
 	}
-	s.log.Warn("sync refused at delivery: no sync modes", "host", hostID, "run", runID, "epoch", epoch, "type", typ)
+	why := syncModesGone
+	if !noModes {
+		why = registryProxyGone
+	}
+	s.log.Warn("message refused at delivery", "why", why, "host", hostID, "run", runID, "epoch", epoch, "type", typ)
 	var later laterEvents
 	switch typ {
 	case proto.MsgSync:
@@ -654,7 +672,7 @@ func (s *Server) refuseSync(ctx context.Context, tx pgx.Tx, hostID string, id in
 			return err
 		}
 		if assigned && epoch == current {
-			if err := s.requeueUnstartedPlacement(ctx, tx, tenantID, runID, epoch, syncModesGone, &later, a); err != nil {
+			if err := s.requeueUnstartedPlacement(ctx, tx, tenantID, runID, epoch, why, &later, a); err != nil {
 				return err
 			}
 		}

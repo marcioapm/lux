@@ -134,16 +134,26 @@ func SavePoolPreemptible(ctx context.Context, tx pgx.Tx, tenantID, name, provide
 
 // checkChosenHost refuses (422) an operator's chosen host for a
 // non-preemptible Run when the host is spot or its runner lacks
-// CapNonPreemptible: hostFit would never place the Run there, and place_on
-// would hold it waiting for that host indefinitely.
-func checkChosenHost(ctx context.Context, tx pgx.Tx, sp *spec.RunSpec, hostID *string) error {
-	if hostID == nil || !sp.NonPreemptible() {
+// CapNonPreemptible, and for one with a registry grant when its runner
+// lacks CapRegistryProxy: hostFit would never place the Run there, and
+// place_on would hold it waiting for that host indefinitely.
+func checkChosenHost(ctx context.Context, tx pgx.Tx, runID string, sp *spec.RunSpec, hostID *string) error {
+	if hostID == nil {
 		return nil
 	}
 	var market string
 	var caps []string
-	if err := tx.QueryRow(ctx, `SELECT coalesce(market, ''), capabilities FROM hosts WHERE id = $1`, *hostID).Scan(&market, &caps); err != nil {
+	var registry bool
+	if err := tx.QueryRow(ctx, `SELECT coalesce(h.market, ''), h.capabilities, r.registry_access IS NOT NULL
+		FROM hosts h, runs r WHERE h.id = $1 AND r.id = $2`, *hostID, runID).Scan(&market, &caps, &registry); err != nil {
 		return err
+	}
+	if registry && !slices.Contains(caps, proto.CapRegistryProxy) {
+		return errf(http.StatusUnprocessableEntity, "invalid_spec",
+			"the chosen host's lux-runner lacks the registry proxy: a Run with registry.access cannot run there")
+	}
+	if !sp.NonPreemptible() {
+		return nil
 	}
 	switch {
 	case market == MarketSpot:
