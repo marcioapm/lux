@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/marcioapm/lux/internal/awsconfig/awsconfigtest"
 )
 
 // isolateAWS points the default chain at the given environment keys only:
@@ -124,4 +126,18 @@ func TestPresignUsesPublicEndpointAndDefaultChain(t *testing.T) {
 	if c := u.Query().Get("X-Amz-Credential"); !strings.HasPrefix(c, "AKIDFROMENV/") {
 		t.Fatalf("presigned with credential %q, want the environment's key", c)
 	}
+}
+
+// No error of the store's quotes what a credential_process printed.
+func TestCredentialProcessOutputStaysOutOfErrors(t *testing.T) {
+	awsconfigtest.CredentialProcess(t)
+	s, err := New(t.Context(), Config{Bucket: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = s.Get(t.Context(), "k")
+	awsconfigtest.RequireHidden(t, err)
+	awsconfigtest.RequireHidden(t, s.Put(t.Context(), "k", strings.NewReader("x"), 1, ""))
+	_, err = s.PresignGet(t.Context(), "k", time.Minute)
+	awsconfigtest.RequireHidden(t, err)
 }

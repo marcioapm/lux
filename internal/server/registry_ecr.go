@@ -13,12 +13,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/credentials/processcreds"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	ecrtypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	ststypes "github.com/aws/aws-sdk-go-v2/service/sts/types"
 	"github.com/aws/smithy-go"
+
+	"github.com/marcioapm/lux/internal/awsconfig"
 )
 
 const (
@@ -156,15 +157,11 @@ func mintECR(ctx context.Context, api ecrAPI, in *sts.AssumeRoleInput) (tok Regi
 	return RegistryToken{User: user, Password: pass, Expires: *d.ExpiresAt}, creds.Expiration, nil
 }
 
-// ecrCallError is call's err. The SDK's errors for an answer, or the output
-// of a credential_process, that it could not read quote it, credentials and
-// all, so those are not wrapped.
+// ecrCallError is call's err. The SDK's error for an answer it could not
+// read quotes it, credentials and all, so that one is not wrapped.
 func ecrCallError(call string, err error) error {
 	if de := (*smithy.DeserializationError)(nil); errors.As(err, &de) {
 		return errors.New(call + ": the answer could not be read")
-	}
-	if pe := (*processcreds.ProviderError)(nil); errors.As(err, &pe) {
-		return errors.New(call + ": luxd's credential_process failed")
 	}
 	return fmt.Errorf("%s: %w", call, err)
 }
@@ -205,7 +202,7 @@ type awsECR struct {
 }
 
 func (r *awsECR) load(ctx context.Context) (aws.Config, error) {
-	r.once.Do(func() { r.cfg, r.err = config.LoadDefaultConfig(ctx, config.WithRegion(r.region)) })
+	r.once.Do(func() { r.cfg, r.err = awsconfig.Load(ctx, config.WithRegion(r.region)) })
 	return r.cfg, r.err
 }
 
