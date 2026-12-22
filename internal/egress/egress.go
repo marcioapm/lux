@@ -17,8 +17,8 @@
 //     link-local and the metadata service, loopback, the control plane),
 //     then the Run's allow set, then on TCP port 443 only its https set
 //     (hosts lux itself needs the Run to reach; absent without any), then
-//     drop. An unrestricted Run's chain
-//     accepts after the hard blocks instead;
+//     drop. An unrestricted Run's chain accepts after the hard blocks
+//     instead;
 //   - input rules so a restricted Run reaches the host only on the DNS
 //     stub's port;
 //   - a DNS redirect: port 53 from any restricted Run goes to its stub.

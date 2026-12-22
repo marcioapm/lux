@@ -153,7 +153,7 @@ func (p *placement) registryProxy() *proto.AssignRegistry {
 	return p.state.Registry
 }
 
-func (p *placement) scopeKeeper() *scopeKeeper {
+func (p *placement) registryScope() *scopeKeeper {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.registry
@@ -182,7 +182,7 @@ func (p *placement) askRegistryScope(reason string) {
 // keepRegistryScope keeps the proxy's scope current until ctx ends, then
 // forgets it.
 func (p *placement) keepRegistryScope(ctx context.Context) {
-	k := p.scopeKeeper()
+	k := p.registryScope()
 	if k == nil {
 		return
 	}
@@ -201,7 +201,7 @@ func (p *placement) onRegistryRecord(at int64, data json.RawMessage) {
 	if json.Unmarshal(data, &d) != nil || d.Phase != "refused" {
 		return
 	}
-	if k := p.scopeKeeper(); k != nil {
+	if k := p.registryScope(); k != nil {
 		k.refused(d.Revision, at)
 	}
 }
@@ -210,7 +210,7 @@ func (p *placement) onRegistryRecord(at int64, data json.RawMessage) {
 // unanswered goes out again now.
 func (r *Runner) repeatRegistryAsks() {
 	for _, p := range r.livePlacements() {
-		if k := p.scopeKeeper(); k != nil {
+		if k := p.registryScope(); k != nil {
 			k.repeat()
 		}
 	}
@@ -223,7 +223,7 @@ func (r *Runner) handleRegistryScope(f proto.Frame) {
 	log := r.log.With("run", f.RunID, "epoch", f.Epoch)
 	var k *scopeKeeper
 	if p := r.placement(f.RunID, f.Epoch); p != nil && f.Epoch != 0 {
-		k = p.scopeKeeper()
+		k = p.registryScope()
 	}
 	if k == nil {
 		log.Info("registry scope dropped: no such placement with a registry proxy")

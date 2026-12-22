@@ -565,7 +565,7 @@ type credentialedMsg struct {
 
 // refuseUndeliverable settles, in place of delivering them, a host's
 // messages that must not reach its runner: undeliverable ones
-// (refuseSync) and credentialed ones it cannot deliver as asked
+// (refuseUnsupported) and credentialed ones it cannot deliver as asked
 // (refuseUncredentialed). Both are found in one transaction, since this
 // runs on every delivery pass; each is settled in its own.
 func (s *Server) refuseUndeliverable(ctx context.Context, hostID string) error {
@@ -573,7 +573,7 @@ func (s *Server) refuseUndeliverable(ctx context.Context, hostID string) error {
 		id    int64
 		runID string
 	}
-	var syncs []refused
+	var unsupported []refused
 	var creds []credentialedMsg
 	err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT id, coalesce(run_id, '') FROM host_messages
@@ -581,7 +581,7 @@ func (s *Server) refuseUndeliverable(ctx context.Context, hostID string) error {
 		if err != nil {
 			return err
 		}
-		syncs, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (refused, error) {
+		unsupported, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (refused, error) {
 			var m refused
 			return m, r.Scan(&m.id, &m.runID)
 		})
@@ -605,23 +605,23 @@ func (s *Server) refuseUndeliverable(ctx context.Context, hostID string) error {
 	if err != nil {
 		return err
 	}
-	for _, m := range syncs {
-		if err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error { return s.refuseSync(ctx, tx, hostID, m.id, m.runID) }); err != nil {
+	for _, m := range unsupported {
+		if err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error { return s.refuseUnsupported(ctx, tx, hostID, m.id, m.runID) }); err != nil {
 			return err
 		}
 	}
-	if len(syncs) > 0 {
+	if len(unsupported) > 0 {
 		s.Kick()
 	}
 	return s.refuseUncredentialed(ctx, hostID, creds)
 }
 
-// refuseSync settles an undeliverable message in place of delivering it,
-// and acks it. A running Run's sync ends failed: a failed git.sync per
-// repository, then sync.done. An assignment's placement, not yet started,
-// is lost and its Run queued again with its sync, so that hostFit waits
-// for a host with the capability.
-func (s *Server) refuseSync(ctx context.Context, tx pgx.Tx, hostID string, id int64, runID string) error {
+// refuseUnsupported settles an undeliverable message in place of
+// delivering it, and acks it. A running Run's sync ends failed: a failed
+// git.sync per repository, then sync.done. An assignment's placement, not
+// yet started, is lost and its Run queued again with its sync, so that
+// hostFit waits for a host with the capability.
+func (s *Server) refuseUnsupported(ctx context.Context, tx pgx.Tx, hostID string, id int64, runID string) error {
 	// The Run first, then its message: as a report's transaction locks them.
 	var tenantID string
 	var current int
@@ -819,8 +819,8 @@ func (s *Server) ackMessage(ctx context.Context, hostID string, id int64) error 
 	err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error {
 		var typ, runID string
 		var epoch int
-		// An assignment's Run first, then the message: the order refuseSync
-		// and reports lock them in.
+		// An assignment's Run first, then the message: the order
+		// refuseUnsupported and reports lock them in.
 		if err := tx.QueryRow(ctx, `SELECT 1 FROM runs WHERE id = (SELECT run_id FROM host_messages
 				WHERE id = $1 AND host_id = $2 AND type = $3 AND acked_at IS NULL) FOR UPDATE`, id, hostID, proto.MsgAssign).Scan(new(int)); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err

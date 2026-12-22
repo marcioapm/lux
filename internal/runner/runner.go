@@ -359,8 +359,8 @@ func (r *Runner) Run(ctx context.Context) error {
 
 // capabilities are Hello's: sync modes only with a shim that has them, spot
 // reclamation only with a shim that answers it (this runner enforces it),
-// the registry proxy only with a shim that serves it, disk scaling only when it is on. Its disk guard always exempts
-// non-preemptible placements.
+// the registry proxy only with a shim that serves it, disk scaling only
+// when it is on. Its disk guard always exempts non-preemptible placements.
 func (r *Runner) capabilities() []string {
 	caps := []string{proto.CapDiff, proto.CapGitCredentials, proto.CapProvisionalNet, proto.CapNonPreemptible, proto.CapRegistryMinted}
 	if r.shimSyncModes {

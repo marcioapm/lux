@@ -364,7 +364,7 @@ func TestRegistryScopeLifecycle(t *testing.T) {
 	// The end: nothing is kept, and a late answer is dropped.
 	writeFile(t, g.bin+".dead", "")
 	adopted := again.placement("run1", 2)
-	eventually(t, "the placements did not end", func() bool { return p.scopeKeeper() == nil && adopted.scopeKeeper() == nil })
+	eventually(t, "the placements did not end", func() bool { return p.registryScope() == nil && adopted.registryScope() == nil })
 	again.handleRegistryScope(frame(2, "-late", time.Hour))
 	if n := len(shim.scopes()); n != 3 {
 		t.Fatalf("%d scopes after the end", n)
@@ -419,7 +419,7 @@ func TestRegistryProxyNeedsGrantAndShim(t *testing.T) {
 				t.Fatalf("%v %s", err, b)
 			}
 			p.askRegistryScope(proto.AskStart)
-			if asks := p.scopeKeeper() != nil; asks != c.want {
+			if asks := p.registryScope() != nil; asks != c.want {
 				t.Fatalf("asks for a scope: %v", asks)
 			}
 		})
