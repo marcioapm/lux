@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"slices"
 	"strings"
@@ -107,6 +108,21 @@ func TestRegistryAskAnswered(t *testing.T) {
 	if sc := ask("h1", "granted", 2, proto.AskAdopt); sc == nil || sc.Token != first.Token {
 		t.Fatal("not the cached token")
 	}
+	// With 50 minutes left and a source that fails, still that one.
+	left := 50 * time.Minute
+	s.access.now = func() time.Time { return first.ExpiresAt.Add(-left) }
+	src.fail = errors.New("AccessDenied")
+	s.answerRegistryAsk(ctx, "h1", proto.Frame{RunID: "granted", Epoch: 2, Data: proto.Marshal(proto.RegistryAsk{Reason: proto.AskAdopt})})
+	var held proto.RegistryScope
+	select {
+	case f := <-conns["h1"].send:
+		_ = json.Unmarshal(f.Data, &held)
+	default:
+	}
+	if held.Token != first.Token || !strings.Contains(logs.String(), "registry token not renewed") {
+		t.Fatalf("a failed mint answered %v:\n%s", held, logs)
+	}
+	left, src.fail = left-registryRetry, nil
 	if sc := ask("h1", "granted", 2, proto.AskRefused); sc == nil || sc.Token == first.Token {
 		t.Fatal("no new token for a refused one")
 	}
@@ -116,13 +132,13 @@ func TestRegistryAskAnswered(t *testing.T) {
 	if err := s.dropRegistryTokens(ctx); err != nil || len(s.access.held()) != 0 {
 		t.Fatalf("kept a superseded revision's token: %v", err)
 	}
-	if sc := ask("h1", "granted", 2, proto.AskRenew); sc == nil || sc.Revision != 1 || sc.Token != "access-token-pw-3" || !strings.Contains(src.policies[2], "acme/widgets/*") {
+	if sc := ask("h1", "granted", 2, proto.AskRenew); sc == nil || sc.Revision != 1 || sc.Token != "access-token-pw-4" || !strings.Contains(src.policies[3], "acme/widgets/*") {
 		t.Fatalf("revision 1: %v", sc)
 	}
 	// One that ends while its token is minted gets no answer.
 	src.during = func() { execSQL(t, s, ctx, `UPDATE placements SET state = 'exited' WHERE id = 'granted-2'`) }
 	execSQL(t, s, ctx, `UPDATE runs SET registry_access_revision = 2 WHERE id = 'granted'`)
-	if sc := ask("h1", "granted", 2, proto.AskRenew); sc != nil || src.mints() != 4 {
+	if sc := ask("h1", "granted", 2, proto.AskRenew); sc != nil || src.mints() != 5 {
 		t.Fatalf("ended during its mint: %v", sc)
 	}
 	if err := s.dropRegistryTokens(ctx); err != nil || len(s.access.held()) != 0 {

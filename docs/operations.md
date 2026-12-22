@@ -611,7 +611,9 @@ database. A host on the polling fallback cannot receive it: its Runs'
 proxies keep answering 503. luxd logs `registry scope sent`, or
 `registry scope not sent` with why (a failed `AssumeRole`, an integration
 removed, a grant outside today's ceiling); the runner keeps asking, with
-pauses of up to 5 minutes.
+pauses of up to 5 minutes. When a renewal fails, luxd logs
+`registry token not renewed` and why, and answers with the token it
+holds while that one is valid.
 
 **Extra egress.** In a Run with a grant and restricted egress, the runner
 also allows TCP port 443 to the registry's host and to

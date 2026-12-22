@@ -23,7 +23,7 @@ type RegistryAccessSource interface {
 const (
 	// registryAccessReuse: a cached token is handed out while it has at
 	// least this long left. Above the runner's renewal lead, so a renewal
-	// always gets a new one.
+	// always mints.
 	registryAccessReuse = time.Hour
 	// registryAccessForce: how often a Run's refused token is replaced.
 	registryAccessForce = time.Minute
@@ -106,7 +106,8 @@ var (
 
 // token is k's token: the cached one, or a mint's under roleARN and
 // policy, waited for until ctx ends. refused discards the cached one, at
-// most once per registryAccessForce.
+// most once per registryAccessForce. When minting fails, the error comes
+// with the cached token if that one is still valid.
 func (m *registryAccessMinter) token(ctx context.Context, k registryAccessKey, refused bool, roleARN string, policy []byte) (RegistryToken, error) {
 	m.mu.Lock()
 	if m.closed {
@@ -136,10 +137,14 @@ func (m *registryAccessMinter) token(ctx context.Context, k registryAccessKey, r
 		defer m.mu.Unlock()
 		return e.tok, nil
 	}
+	if refused {
+		// Being replaced, forced or not: no answer if that fails.
+		e.tok = RegistryToken{}
+	}
 	if e.flight == nil {
 		if now.Sub(e.failedAt) < registryRetry {
 			defer m.mu.Unlock()
-			return RegistryToken{}, fmt.Errorf("%w: %w", errRegistryBackoff, e.lastErr)
+			return e.valid(now), fmt.Errorf("%w: %w", errRegistryBackoff, e.lastErr)
 		}
 		m.startMint(e, roleARN, policy)
 	}
@@ -147,10 +152,23 @@ func (m *registryAccessMinter) token(ctx context.Context, k registryAccessKey, r
 	m.mu.Unlock()
 	select {
 	case <-f.done:
-		return f.tok, f.err
 	case <-ctx.Done():
 		return RegistryToken{}, ctx.Err()
 	}
+	if f.err == nil {
+		return f.tok, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return e.valid(m.now()), f.err
+}
+
+// valid is e's token unless it has expired. Call with the minter's mu held.
+func (e *registryAccessEntry) valid(now time.Time) RegistryToken {
+	if !e.tok.Expires.After(now) {
+		return RegistryToken{}
+	}
+	return e.tok
 }
 
 // startMint mints e's token in its own goroutine. Call with m.mu held.

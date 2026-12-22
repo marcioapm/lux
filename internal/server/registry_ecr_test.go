@@ -19,6 +19,7 @@ import (
 	ecrtypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	ststypes "github.com/aws/aws-sdk-go-v2/service/sts/types"
+	"github.com/aws/smithy-go"
 )
 
 const testPullRole = "arn:aws:iam::123456789012:role/lux-registry-pull"
@@ -187,6 +188,27 @@ func TestECRFailure(t *testing.T) {
 			return nil, errors.New("AccessDeniedException: ecr:GetAuthorizationToken")
 		}
 	}, "ecr:GetAuthorizationToken: AccessDeniedException", "")
+}
+
+// The SDK's error for an answer it could not read quotes it: neither
+// call's reaches the mint's error, wrapped or not.
+func TestECRUnreadableAnswer(t *testing.T) {
+	unreadable := &smithy.OperationError{ServiceID: "ECR", OperationName: "op", Err: &smithy.DeserializationError{
+		Err: errors.New(`invalid character after {"authorizationToken":"SENTINEL-token`), Snapshot: []byte("SENTINEL-token")}}
+	for step, setup := range map[string]func(*fakeECR){
+		"sts:AssumeRole": func(f *fakeECR) { f.fail = unreadable },
+		"ecr:GetAuthorizationToken": func(f *fakeECR) {
+			f.token = func() (*ecrtypes.AuthorizationData, error) { return nil, unreadable }
+		},
+	} {
+		requireECRFails(t, setup, step+": the answer could not be read", "SENTINEL")
+		src, fake := testECR(func() time.Time { return ecrNow })
+		setup(fake)
+		_, err := src.Mint(context.Background(), "acme")
+		if de := (*smithy.DeserializationError)(nil); errors.As(err, &de) {
+			t.Errorf("%s: wraps the SDK's error", step)
+		}
+	}
 }
 
 // A response without a token or its expiry is no token.

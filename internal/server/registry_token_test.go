@@ -209,6 +209,45 @@ func TestRegistryTokenBackoff(t *testing.T) {
 	})
 }
 
+// While minting fails or backs off, an ask gets the cached token until it
+// expires; one that says the registry refused it never does.
+func TestRegistryTokenMintFails(t *testing.T) {
+	for _, joins := range []bool{false, true} {
+		tokenTest(t, func(t *testing.T, m *registryAccessMinter, src *fakeAccessSource) {
+			k := tokenKey("r1", 1, 0)
+			first := mustToken(t, m, k, false)
+			time.Sleep(src.ttl - 50*time.Minute)
+			src.fail = errors.New("AccessDenied")
+			ask := func(refused bool, want string) {
+				t.Helper()
+				if tok, err := m.token(t.Context(), k, refused, "role", nil); err == nil || tok.Password != want {
+					t.Fatalf("%q, %v with %d mints; want %q and the failure", tok.Password, err, src.mints(), want)
+				}
+			}
+			ask(false, first) // the mint fails
+			ask(false, first) // backs off
+			if src.mints() != 2 {
+				t.Fatalf("%d mints", src.mints())
+			}
+			if !joins {
+				time.Sleep(50*time.Minute - time.Second)
+				ask(false, first)
+				time.Sleep(time.Second)
+				ask(false, "")
+				return
+			}
+			// A refusal that joins a mint under way discards it too.
+			time.Sleep(registryRetry)
+			src.gate = make(chan struct{})
+			go func() { _, _ = m.token(t.Context(), k, false, "role", nil) }()
+			synctest.Wait()
+			go func() { synctest.Wait(); close(src.gate) }()
+			ask(true, "")
+			ask(false, "")
+		})
+	}
+}
+
 func TestRegistryTokenRefused(t *testing.T) {
 	tokenTest(t, func(t *testing.T, m *registryAccessMinter, src *fakeAccessSource) {
 		k := tokenKey("r1", 1, 0)

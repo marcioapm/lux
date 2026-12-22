@@ -18,7 +18,7 @@ import (
 const (
 	// registryRenewLead: a renewal is asked for this long before the
 	// token's expiry, and up to registryRenewSpread earlier. Together they
-	// stay below luxd's registryAccessReuse, so its answer is a new token.
+	// stay below luxd's registryAccessReuse, so luxd mints for it.
 	registryRenewLead   = 30 * time.Minute
 	registryRenewSpread = 10 * time.Minute
 	// The pauses between unanswered asks double from Min up to Max.

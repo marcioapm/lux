@@ -17,6 +17,7 @@ import (
 	ecrtypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	ststypes "github.com/aws/aws-sdk-go-v2/service/sts/types"
+	"github.com/aws/smithy-go"
 )
 
 const (
@@ -130,14 +131,14 @@ func (s *ECRSource) Mint(ctx context.Context, owner string) (RegistryToken, erro
 func mintECR(ctx context.Context, api ecrAPI, in *sts.AssumeRoleInput) (tok RegistryToken, session *time.Time, err error) {
 	creds, err := api.AssumeRole(ctx, in)
 	if err != nil {
-		return RegistryToken{}, nil, fmt.Errorf("sts:AssumeRole: %w", err)
+		return RegistryToken{}, nil, ecrCallError("sts:AssumeRole", err)
 	}
 	if creds == nil {
 		return RegistryToken{}, nil, errors.New("sts:AssumeRole: no credentials")
 	}
 	d, err := api.AuthorizationToken(ctx, creds)
 	if err != nil {
-		return RegistryToken{}, nil, fmt.Errorf("ecr:GetAuthorizationToken: %w", err)
+		return RegistryToken{}, nil, ecrCallError("ecr:GetAuthorizationToken", err)
 	}
 	if d == nil || d.AuthorizationToken == nil || d.ExpiresAt == nil {
 		return RegistryToken{}, nil, errors.New("ecr:GetAuthorizationToken: no token")
@@ -152,6 +153,15 @@ func mintECR(ctx context.Context, api ecrAPI, in *sts.AssumeRoleInput) (tok Regi
 		return RegistryToken{}, nil, errors.New("ecr:GetAuthorizationToken: token is not AWS:password")
 	}
 	return RegistryToken{User: user, Password: pass, Expires: *d.ExpiresAt}, creds.Expiration, nil
+}
+
+// ecrCallError is call's err. The SDK's error for an answer it could not
+// read quotes the answer, credentials and all, so that one is not wrapped.
+func ecrCallError(call string, err error) error {
+	if de := (*smithy.DeserializationError)(nil); errors.As(err, &de) {
+		return errors.New(call + ": the answer could not be read")
+	}
+	return fmt.Errorf("%s: %w", call, err)
 }
 
 const (

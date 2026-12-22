@@ -372,7 +372,7 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 			case asks <- struct{}{}:
 				go func() { defer func() { <-asks }(); s.answerRegistryAsk(ctx, c.hostID, f) }()
 			default:
-				s.log.Warn("registry scope not sent", "host", c.hostID, "why", "too many asks at once")
+				s.log.Warn("registry scope not sent", "host", c.hostID, "run", truncate(f.RunID, 64), "why", "too many asks at once")
 			}
 		default:
 			reply := s.handleReport(ctx, c.hostID, f)

@@ -66,8 +66,11 @@ func (s *Server) registryScope(ctx context.Context, hostID, runID string, epoch 
 		return none, errors.New("no token source")
 	}
 	tok, err := s.access.token(ctx, g.key, refused, in.ContainerRoleARN, policy)
-	if err != nil {
+	if err != nil && tok.Password == "" {
 		return none, fmt.Errorf("minting: %w", err)
+	}
+	if err != nil {
+		s.log.Warn("registry token not renewed", "host", hostID, "run", runID, "epoch", epoch, "expires", tok.Expires, "why", err)
 	}
 	// The Run may have moved, ended or changed its grant during the mint.
 	if now, err := s.registryGrant(ctx, hostID, runID, epoch); err != nil {
