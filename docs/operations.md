@@ -591,8 +591,9 @@ The region is `[registry.ecr] region`; the host, `[registry] host`.
 is not empty, luxd assumes `container_role_arn` with its own credentials,
 for 15 minutes, with a session policy that allows exactly the grant's
 paths and denies the rest, and calls `ecr:GetAuthorizationToken`. The
-token lasts until the expiry ECR gives it, about 12 hours, whatever the
-session's. The role therefore needs:
+token outlives the session
+([its life, and who holds it](security.md#workloads)). The role therefore
+needs:
 
 - a **trust policy** that lets luxd's own identity call `sts:AssumeRole`,
   and only that: luxd sends no session tags, so no `sts:TagSession`;
@@ -608,16 +609,13 @@ luxd's own identity needs `sts:AssumeRole` on the role.
 
 **Delivery.** The runner asks for the token over its WebSocket once a
 placement's shim is up, after its own restart, 30 to 40 minutes before
-the token expires, and when the registry refuses it; luxd answers only
-the host that has the Run's current placement. The token is held in the
-memory of luxd, lux-runner and lux-shim, never on a disk or in the
-database. A host on the polling fallback cannot receive it: its Runs'
-proxies keep answering 503. luxd logs `registry scope sent`, or
-`registry scope not sent` with why (a failed `AssumeRole`, an integration
-removed, a grant outside today's ceiling); the runner keeps asking, with
-pauses of up to 5 minutes. When a renewal fails, luxd logs
-`registry token not renewed` and why, and answers with the token it
-holds while that one is valid.
+the token expires, and when the registry refuses it. A host on the polling
+fallback cannot receive it: its Runs' proxies keep answering 503. luxd
+logs `registry scope sent`, or `registry scope not sent` with why (a
+failed `AssumeRole`, an integration removed, a grant outside today's
+ceiling); the runner keeps asking, with pauses of up to 5 minutes. When a
+renewal fails, luxd logs `registry token not renewed` and why, and answers
+with the token it holds while that one is valid.
 
 **Extra egress.** In a Run with a grant and restricted egress, the runner
 also allows TCP port 443 to the registry's host and to
@@ -651,9 +649,8 @@ account that submitted it and a revision (0); later changes to the
 ceiling do not rewrite recorded grants. Removing an integration refuses
 new grants from its account, and so does narrowing it for paths now
 outside. A Run already granted what the ceiling no longer covers gets no
-further token; one it already has works until it expires. A replay is held
-to the same: an `Idempotency-Key` replay of an earlier submit is checked
-against the current ceiling too, and gets 403 rather than the Run it made
+further token; one it already has works until it expires. An
+`Idempotency-Key` replay is checked against the current ceiling too
 ([the RunSpec](runspec.md#registry-access)).
 
 ## Where bytes live

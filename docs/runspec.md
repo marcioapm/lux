@@ -711,12 +711,12 @@ that holds the credential and forwards what the grant allows:
   `/.lux/services/.registry.sock`. It is plain HTTP: a client that
   wants TLS even on loopback needs it listed as an insecure registry.
 - **No login.** The proxy asks for no credentials and ignores any it is
-  sent. The workload never sees the registry's token: it is in no
-  environment variable, file or API answer, only in lux-shim's memory.
+  sent. The workload never sees the registry's token
+  ([where it is held](security.md#workloads)).
 - **Not ready at first.** The Run starts without waiting for its token.
   Until it arrives, normally within seconds, registry requests get 503 with
   `Retry-After`; build clients take that as a cache miss. The same happens
-  if luxd cannot renew the token before it expires (about 12 hours).
+  if luxd cannot renew the token before it expires.
 - **Status.** `GET http://$LUX_REGISTRY/_lux/registry` answers
   `{"revision":0,"ready":true,"read":[...],"push":[...]}`: the grant in
   force, and whether requests can be served now.
@@ -729,8 +729,7 @@ that holds the credential and forwards what the grant allows:
   rules, these match addresses, which AWS shares among its customers: the
   workload itself can also reach other S3 buckets and other registries
   served from them, with credentials of its own, and can send data there.
-  lux's token gives it no access to those. See the known limitation under
-  [Network egress](#network-egress).
+  lux's token gives it no access to those.
 - **Hosts.** The Run is placed only on a host whose lux-runner has the
   registry proxy; until one is available it waits and its `stateReason`
   says so.
@@ -1685,8 +1684,7 @@ echo $LUX_SERVICE_TRACKER_API   # unix:/.lux/services/tracker-api.sock
 
 **Default deny.** A Run can reach only the CIDRs and hostnames in
 `network.egress`. A spec with no rules reaches nothing. The one exception
-is a Run with [`registry.access`](#registry-access): it also reaches the
-registry's host and its region's ECR layer bucket, on TCP port 443.
+is what [`registry.access`](#registry-access) adds.
 
 - **CIDRs** are allowed as written.
 - **Hostnames** are resolved by the runner (not the container) when the Run
