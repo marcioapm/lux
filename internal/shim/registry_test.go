@@ -113,6 +113,16 @@ func registryTestCert(t *testing.T) (tls.Certificate, *x509.CertPool) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, roots
 }
 
+// scopedRegistryProxy is a proxy without the fakes.
+func scopedRegistryProxy(t *testing.T, s registryScope) *registryProxy {
+	t.Helper()
+	p := newRegistryProxy(NewRedactor(nil))
+	if err := p.setScope(s); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func (f *registryFakes) setScope(s registryScope) {
 	f.t.Helper()
 	if err := f.proxy.setScope(s); err != nil {
@@ -139,6 +149,15 @@ func (f *registryFakes) seen() (ecr, s3 []*http.Request) {
 	ecr, s3 = f.ecrSeen, f.s3Seen
 	f.ecrSeen, f.s3Seen = nil, nil
 	return ecr, s3
+}
+
+// awaitECR waits for n requests to reach the registry, and forgets them.
+func (f *registryFakes) awaitECR(n int) (ecr []*http.Request) {
+	for deadline := time.Now().Add(20 * time.Second); len(ecr) < n && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		more, _ := f.seen()
+		ecr = append(ecr, more...)
+	}
+	return ecr
 }
 
 // serveECR answers as ECR does: 201 to a PATCH, 307 to a blob GET.
@@ -175,6 +194,16 @@ func (f *registryFakes) serveS3(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "", time.Time{}, strings.NewReader("0123456789"))
 }
 
+// answerWith answers with a status and headers only.
+func answerWith(status int, header ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		for i := 0; i < len(header); i += 2 {
+			w.Header().Set(header[i], header[i+1])
+		}
+		w.WriteHeader(status)
+	}
+}
+
 type registryAnswer struct {
 	status int
 	header http.Header
@@ -196,34 +225,36 @@ func (a registryAnswer) ociError() string {
 
 func (f *registryFakes) do(method, path, body string, header ...string) registryAnswer {
 	f.t.Helper()
-	req, err := http.NewRequest(method, f.url+path, strings.NewReader(body))
+	a, err := f.send(method, path, strings.NewReader(body), header...)
 	if err != nil {
-		f.t.Fatal(err)
+		f.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	return a
+}
+
+// send returns an error also when the answer's body does not end cleanly.
+func (f *registryFakes) send(method, path string, body io.Reader, header ...string) (registryAnswer, error) {
+	req, err := http.NewRequest(method, f.url+path, body)
+	if err != nil {
+		return registryAnswer{}, err
 	}
 	for i := 0; i < len(header); i += 2 {
 		req.Header.Add(header[i], header[i+1])
 	}
 	res, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
-		f.t.Fatalf("%s %s: %v", method, path, err)
+		return registryAnswer{}, err
 	}
 	defer res.Body.Close()
 	b, err := io.ReadAll(res.Body)
-	if err != nil {
-		f.t.Fatalf("%s %s: %v", method, path, err)
-	}
-	return registryAnswer{res.StatusCode, res.Header, string(b)}
+	return registryAnswer{res.StatusCode, res.Header, string(b)}, err
 }
 
 // raw sends a request target as is.
 func (f *registryFakes) raw(method, target string) registryAnswer {
 	f.t.Helper()
-	c, err := net.Dial("tcp", strings.TrimPrefix(f.url, "http://"))
-	if err != nil {
-		f.t.Fatal(err)
-	}
+	c := dialRegistry(f.t, strings.TrimPrefix(f.url, "http://"))
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(10 * time.Second))
 	fmt.Fprintf(c, "%s %s HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n", method, target)
 	res, err := http.ReadResponse(bufio.NewReader(c), &http.Request{Method: method})
 	if err != nil {
@@ -232,6 +263,18 @@ func (f *registryFakes) raw(method, target string) registryAnswer {
 	defer res.Body.Close()
 	b, _ := io.ReadAll(res.Body)
 	return registryAnswer{res.StatusCode, res.Header, string(b)}
+}
+
+// dialRegistry returns a connection for the caller to close, before the
+// server: that waits for it.
+func dialRegistry(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetDeadline(time.Now().Add(20 * time.Second))
+	return c
 }
 
 func (f *registryFakes) nothingForwarded(what string) {
@@ -365,12 +408,7 @@ func TestRegistryProxyUploadsHaveTheirOwnConnections(t *testing.T) {
 			}
 		}()
 	}
-	var ecr []*http.Request
-	for deadline := time.Now().Add(20 * time.Second); len(ecr) < 2 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		more, _ := f.seen()
-		ecr = append(ecr, more...)
-	}
-	if len(ecr) != 2 || ecr[0].ProtoMajor != 1 || ecr[0].RemoteAddr == ecr[1].RemoteAddr {
+	if ecr := f.awaitECR(2); len(ecr) != 2 || ecr[0].ProtoMajor != 1 || ecr[0].RemoteAddr == ecr[1].RemoteAddr {
 		t.Errorf("not on two HTTP/1 connections: %v", ecr)
 	}
 }
@@ -618,10 +656,7 @@ func TestRegistryProxyUploads(t *testing.T) {
 	f := newRegistryFakes(t)
 	for _, loc := range []string{"https://other.example.com/v2/org/base/team/app/blobs/uploads/id1", "/v2/other/team/app/blobs/uploads/id1",
 		"/v2/org/base/team/app/blobs/uploads/id1?s=" + testRegistryToken} {
-		f.handleECR(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Location", loc)
-			w.WriteHeader(202)
-		})
+		f.handleECR(answerWith(202, "Location", loc))
 		if a := f.do("POST", "/v2/team/app/blobs/uploads/", ""); a.status != 502 || a.ociError() == "" || a.header["Location"] != nil {
 			t.Errorf("Location %s: %v", loc, a)
 		}
@@ -662,36 +697,27 @@ func TestRegistryProxyBlobs(t *testing.T) {
 			t.Errorf("%s: %v, %d requests to storage", what, a, len(s3))
 		}
 	}
-	redirect := func(to string) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Location", to)
-			w.WriteHeader(307)
-		}
-	}
 	for _, to := range badBlobTargets {
-		f.handleECR(redirect(to))
+		f.handleECR(answerWith(307, "Location", to))
 		refused("redirect to "+to, f.do("GET", blob+testDigest, ""), 0)
 	}
 	const good = "https://" + testBucketHost + "/layer"
-	f.handleECR(redirect(good))
+	f.handleECR(answerWith(307, "Location", good))
 	refused("manifest redirect", f.do("GET", "/v2/stem/a/manifests/v1", ""), 0)
-	f.handleS3(redirect(good + "?again"))
+	f.handleS3(answerWith(307, "Location", good+"?again"))
 	refused("second redirect", f.do("GET", blob+testDigest, ""), 1)
 	for status, want := range map[int]int{404: 404, 416: 416, 500: 500, 503: 503, 400: 502, 403: 502} {
-		f.handleS3(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) })
+		f.handleS3(answerWith(status))
 		if a := f.do("GET", blob+testDigest, ""); a.status != want {
 			t.Errorf("storage %d: %v", status, a)
 		}
 	}
 	// The redirect came without a digest: storage's is not shown instead.
-	f.handleS3(func(w http.ResponseWriter, r *http.Request) { w.Header().Set("Docker-Content-Digest", "forged") })
+	f.handleS3(answerWith(200, "Docker-Content-Digest", "forged"))
 	if a := f.do("GET", blob+testDigest, ""); a.status != 200 || a.header["Docker-Content-Digest"] != nil {
 		t.Errorf("storage's digest: %v", a)
 	}
-	f.handleECR(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Location", good+"?"+testPresigned)
-		w.WriteHeader(200)
-	})
+	f.handleECR(answerWith(200, "Location", good+"?"+testPresigned))
 	if a := f.do("GET", blob+testDigest, ""); a.status != 200 || a.header["Location"] != nil {
 		t.Errorf("200 with a Location: %v", a)
 	}
@@ -704,13 +730,8 @@ func TestRegistryProxyTruncatedBlob(t *testing.T) {
 		w.(http.Flusher).Flush()
 		panic(http.ErrAbortHandler)
 	})
-	res, err := http.Get(f.url + "/v2/team/app/blobs/" + testDigest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	if b, err := io.ReadAll(res.Body); err == nil {
-		t.Errorf("ended cleanly with %q", b)
+	if a, err := f.send("GET", "/v2/team/app/blobs/"+testDigest, nil); a.status != 200 || err == nil {
+		t.Errorf("%v, %v; want a 200 that does not end cleanly", a, err)
 	}
 }
 
@@ -746,10 +767,7 @@ func TestRegistryProxyUpstreamUnauthorized(t *testing.T) {
 		defer mu.Unlock()
 		told = append(told, rev)
 	}
-	f.handleECR(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Www-Authenticate", `Basic realm="https://registry.example.com/"`)
-		w.WriteHeader(401)
-	})
+	f.handleECR(answerWith(401, "Www-Authenticate", `Basic realm="https://registry.example.com/"`))
 	try := func() {
 		var wg sync.WaitGroup
 		for range 4 {
@@ -781,13 +799,10 @@ func TestRegistryProxyUpstreamUnauthorized(t *testing.T) {
 // A late 401 to a replaced token is no news, and does not hide the next.
 func TestRegistryProxyStaleUnauthorized(t *testing.T) {
 	for _, revision := range []int{1, 2} {
-		p := newRegistryProxy(NewRedactor(nil))
+		s := testRegistryScope()
+		p := scopedRegistryProxy(t, s)
 		var told []int
 		p.onUnauthorized = func(rev int) { told = append(told, rev) }
-		s := testRegistryScope()
-		if err := p.setScope(s); err != nil {
-			t.Fatal(err)
-		}
 		old := p.current()
 		s.revision, s.token = revision, "renewed-token"
 		if err := p.setScope(s); err != nil {
@@ -816,7 +831,7 @@ func TestRegistryProxyStaleUnauthorized(t *testing.T) {
 // ECR refuses a blob HEAD without push rights; that is not a missing blob.
 func TestRegistryProxyForbiddenHead(t *testing.T) {
 	f := newRegistryFakes(t)
-	f.handleECR(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(403) })
+	f.handleECR(answerWith(403))
 	if a := f.do("HEAD", "/v2/stem/a/blobs/"+testDigest, ""); a.status != 403 || a.header.Get("Content-Type") != "application/json" {
 		t.Errorf("HEAD: %v", a)
 	}
@@ -856,13 +871,9 @@ func TestRegistryProxyReadiness(t *testing.T) {
 		f.nothingForwarded(what)
 	}
 	scoped := func(left time.Duration) *registryProxy {
-		p := newRegistryProxy(NewRedactor(nil))
 		s := testRegistryScope()
 		s.revision, s.expiresAt = 7, time.Now().Add(left)
-		if err := p.setScope(s); err != nil {
-			t.Fatal(err)
-		}
-		return p
+		return scopedRegistryProxy(t, s)
 	}
 	lists := `"read":["stem/*","team/app"],"push":["team/app"]}`
 	check("no scope", newRegistryProxy(NewRedactor(nil)), false, `{"revision":0,"ready":false,"read":[],"push":[]}`)
@@ -901,11 +912,8 @@ func TestRegistryProxySetScope(t *testing.T) {
 }
 
 func TestRegistryProxyCopiesScopeLists(t *testing.T) {
-	p := newRegistryProxy(NewRedactor(nil))
 	s := testRegistryScope()
-	if err := p.setScope(s); err != nil {
-		t.Fatal(err)
-	}
+	p := scopedRegistryProxy(t, s)
 	s.read[0], s.push[0] = "other", "other"
 	if p.current().allows("other", registryRead) || p.current().allows("other", registryPush) {
 		t.Error("the caller's list is the scope's")
@@ -918,15 +926,11 @@ func (f *registryFakes) openPatch(name string) (body *io.PipeWriter, done chan r
 	f.t.Cleanup(func() { pw.Close() })
 	done = make(chan registryAnswer, 1)
 	go func() {
-		req, _ := http.NewRequest("PATCH", f.url+"/v2/"+name+"/blobs/uploads/id1", pr)
-		res, err := http.DefaultTransport.RoundTrip(req)
+		a, err := f.send("PATCH", "/v2/"+name+"/blobs/uploads/id1", pr)
 		if err != nil {
-			done <- registryAnswer{body: err.Error()}
-			return
+			a.body = err.Error()
 		}
-		defer res.Body.Close()
-		b, _ := io.ReadAll(res.Body)
-		done <- registryAnswer{res.StatusCode, res.Header, string(b)}
+		done <- a
 	}()
 	return pw, done
 }
@@ -1096,13 +1100,8 @@ func TestRegistryProxyAbortAsTheBodyEnds(t *testing.T) {
 					fl.forward(aw, "")
 				}))
 				defer srv.Close()
-				var err error
-				c, err = net.Dial("tcp", srv.Listener.Addr().String())
-				if err != nil {
-					t.Fatal(err)
-				}
+				c = dialRegistry(t, srv.Listener.Addr().String())
 				defer c.Close()
-				c.SetDeadline(time.Now().Add(20 * time.Second))
 				br := bufio.NewReader(c)
 				send := func(req string) *http.Response {
 					t.Helper()
@@ -1131,13 +1130,8 @@ func TestRegistryProxyRevoke(t *testing.T) {
 	f := newRegistryFakes(t)
 	body, done := f.openPatch("team/app")
 	io.WriteString(body, "hello")
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
-		if ecr, _ := f.seen(); len(ecr) == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the upload did not reach the registry")
-		}
+	if ecr := f.awaitECR(1); len(ecr) != 1 {
+		t.Fatal("the upload did not reach the registry")
 	}
 	f.setScope(revokedRegistryScope())
 	if a := await(t, "the upload's answer", done); a.status != 403 || a.ociError() != ociDenied {
@@ -1173,10 +1167,7 @@ func (d *deadlineWriter) SetReadDeadline(time.Time) error    { return nil }
 
 func TestRegistryFlightWriteDeadline(t *testing.T) {
 	flight := func() (*deadlineWriter, *registryFlight) {
-		p := newRegistryProxy(NewRedactor(nil))
-		if err := p.setScope(testRegistryScope()); err != nil {
-			t.Fatal(err)
-		}
+		p := scopedRegistryProxy(t, testRegistryScope())
 		w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
 		f, _ := p.admit(w, httptest.NewRequest("GET", "/", nil), registryRoute{name: "team/app"}, registryRead, "")
 		return w, f
@@ -1251,6 +1242,18 @@ func TestRegistryFlightAllowedBy(t *testing.T) {
 func TestRegistryProxyStall(t *testing.T) {
 	f := newRegistryFakes(t)
 	f.proxy.stall = 300 * time.Millisecond
+	truncated := func(t *testing.T) registryAnswer {
+		t.Helper()
+		done := make(chan registryAnswer, 1)
+		go func() {
+			a, err := f.send("GET", "/v2/team/app/blobs/"+testDigest, nil)
+			if err == nil {
+				t.Error("a truncated blob ended cleanly")
+			}
+			done <- a
+		}()
+		return await(t, "body", done)
+	}
 
 	t.Run("client stops sending", func(t *testing.T) {
 		body, done := f.openPatch("team/app")
@@ -1277,15 +1280,8 @@ func TestRegistryProxyStall(t *testing.T) {
 			<-r.Context().Done()
 			panic(http.ErrAbortHandler)
 		})
-		res, err := http.Get(f.url + "/v2/team/app/blobs/" + testDigest)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer res.Body.Close()
-		done := make(chan error, 1)
-		go func() { _, err := io.ReadAll(res.Body); done <- err }()
-		if err := await(t, "body", done); err == nil {
-			t.Error("a truncated blob ended cleanly")
+		if a := truncated(t); a.status != 200 {
+			t.Errorf("%v", a)
 		}
 	})
 	t.Run("client stops reading", func(t *testing.T) {
@@ -1310,18 +1306,7 @@ func TestRegistryProxyStall(t *testing.T) {
 			<-r.Context().Done()
 			panic(http.ErrAbortHandler)
 		})
-		done := make(chan error, 1)
-		go func() {
-			res, err := http.Get(f.url + "/v2/team/app/blobs/" + testDigest)
-			if err == nil {
-				_, err = io.ReadAll(res.Body)
-				res.Body.Close()
-			}
-			done <- err
-		}()
-		if err := await(t, "body", done); err == nil {
-			t.Error("ended cleanly")
-		}
+		truncated(t)
 	})
 	t.Run("error body", func(t *testing.T) {
 		for status, h := range map[int]http.HandlerFunc{
@@ -1461,13 +1446,9 @@ func TestRegistryProxyEarlyAnswerCloses(t *testing.T) {
 	srv.Listener = lateListener{srv.Listener, reading}
 	srv.Start()
 	defer srv.Close()
-	c, err := net.Dial("tcp", srv.Listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := dialRegistry(t, srv.Listener.Addr().String())
 	defer c.Close()
 	fmt.Fprintf(c, "POST /v2/team/app/blobs/uploads/ HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nhello")
-	c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if b, err := io.ReadAll(c); err != nil || !strings.HasPrefix(string(b), "HTTP/1.1 413 ") {
 		t.Fatalf("connection not closed after %q: %v", b, err)
 	}

@@ -21,7 +21,10 @@ const (
 type generated struct {
 	size, off int64
 	resume    <-chan struct{}
+	sum       uint32 // of what was read so far
 }
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
 func (g *generated) Read(p []byte) (int, error) {
 	const first = 1 << 20
@@ -44,13 +47,14 @@ func (g *generated) Read(p []byte) (int, error) {
 		binary.LittleEndian.PutUint64(p[i:], uint64(g.off)+uint64(i))
 	}
 	g.off += int64(n)
+	g.sum = crc32.Update(g.sum, castagnoli, p[:n])
 	return n, nil
 }
 
 // checkedCopy reads r to its end, closing resume after the first MiB, and
 // returns its length and checksum.
 func checkedCopy(r io.Reader, resume chan<- struct{}) (int64, uint32, error) {
-	sum := crc32.New(crc32.MakeTable(crc32.Castagnoli))
+	sum := crc32.New(castagnoli)
 	n, err := io.CopyN(sum, r, 1<<20)
 	if err != nil {
 		return n, 0, err
@@ -58,18 +62,6 @@ func checkedCopy(r io.Reader, resume chan<- struct{}) (int64, uint32, error) {
 	close(resume)
 	m, err := io.CopyBuffer(sum, struct{ io.Reader }{r}, make([]byte, 64<<10))
 	return n + m, sum.Sum32(), err
-}
-
-// summed is a generated stream that sums what it hands out.
-type summed struct {
-	generated
-	sum uint32
-}
-
-func (s *summed) Read(p []byte) (int, error) {
-	n, err := s.generated.Read(p)
-	s.sum = crc32.Update(s.sum, crc32.MakeTable(crc32.Castagnoli), p[:n])
-	return n, err
 }
 
 // heapPeak samples the heap until stop, which returns its largest growth.
@@ -107,7 +99,7 @@ func TestRegistryProxyStreams(t *testing.T) {
 		sum uint32
 		err error
 	}
-	check := func(t *testing.T, sent *summed, got result, peak uint64) {
+	check := func(t *testing.T, sent *generated, got result, peak uint64) {
 		t.Helper()
 		t.Logf("peak heap growth %.1f MiB", float64(peak)/(1<<20))
 		if got.err != nil || got.n != registryStreamSize || got.sum != sent.sum {
@@ -125,7 +117,7 @@ func TestRegistryProxyStreams(t *testing.T) {
 			received <- result{n, sum, err}
 			w.WriteHeader(201)
 		})
-		body := &summed{generated: generated{size: registryStreamSize, resume: resume}}
+		body := &generated{size: registryStreamSize, resume: resume}
 		stop := heapPeak()
 		req, _ := http.NewRequest("PATCH", f.url+"/v2/team/app/blobs/uploads/id1", body)
 		res, err := http.DefaultClient.Do(req)
@@ -141,7 +133,7 @@ func TestRegistryProxyStreams(t *testing.T) {
 	t.Run("pull", func(t *testing.T) {
 		f := newRegistryFakes(t)
 		resume := make(chan struct{})
-		body := &summed{generated: generated{size: registryStreamSize, resume: resume}}
+		body := &generated{size: registryStreamSize, resume: resume}
 		sent := make(chan error, 1)
 		f.handleS3(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", fmt.Sprint(registryStreamSize))
