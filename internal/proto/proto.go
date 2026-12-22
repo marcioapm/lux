@@ -462,6 +462,16 @@ type Assign struct {
 	// in-region registry, attached at send time like Secrets (never
 	// stored), only to a runner with CapRegistryMinted.
 	RegistryCredentials []RegistryCredential `json:"registryCredentials,omitempty"`
+	// Registry: the Run has registry.access. Its scope, which has a token,
+	// comes only as a MsgRegistryScope. Only to a runner with
+	// CapRegistryProxy.
+	Registry *AssignRegistry `json:"registry,omitempty"`
+}
+
+// AssignRegistry is where a Run's registry proxy leads.
+type AssignRegistry struct {
+	Host   string `json:"host"`
+	Region string `json:"region"`
 }
 
 // RegistryCredential is one containers auth.json entry. Registry is the
@@ -476,6 +486,11 @@ type RegistryCredential struct {
 // CapRegistryMinted is the Hello capability of a runner that writes
 // Assign.RegistryCredentials into its auth file.
 const CapRegistryMinted = "registry-minted"
+
+// CapRegistryProxy is the Hello capability of a runner that asks for a
+// placement's registry scope and whose lux-shim serves the registry proxy
+// (ShimCapRegistry). Runs with registry.access are placed only on such.
+const CapRegistryProxy = "registry-proxy"
 
 // SyncRef asks for a repository's checkout to be moved to ref (a branch,
 // tag or sha), fetched through the host's mirror. Mode says when it may
