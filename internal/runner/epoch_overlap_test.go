@@ -261,8 +261,12 @@ func TestStaleEpochDoesNotKillTheNextEpochsContainer(t *testing.T) {
 	writeFile(t, f.bin+".ctr", "ctr-2")
 	f.nackHeld()
 	// The fence's kill runs in its own goroutine: wait for it, then
-	// require it to be the only one.
-	f.waitFile(t, f.bin+".killed")
+	// require it to be the only one. The shell creates the file before it
+	// writes the id.
+	waitFor(t, "the fence killed nothing", func() bool {
+		b, _ := os.ReadFile(f.bin + ".killed")
+		return len(b) > 0
+	})
 	if b, _ := os.ReadFile(f.bin + ".killed"); string(b) != "ctr-1\n" {
 		t.Errorf("killed %q, want epoch 1's own ctr-1 only; podman:\n%s", b, f.podmanLog())
 	}
