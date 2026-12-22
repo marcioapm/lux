@@ -122,6 +122,10 @@ type ShimConfig struct {
 	// (sandbox.cgroupDelegation; docs/podman.md#limits-of-nested-containers).
 	// A shim that cannot falls back to one cgroup and says so once.
 	DelegateCgroup bool `json:"delegateCgroup,omitempty"`
+	// RegistryProxy: the Run has registry.access, so the shim serves the
+	// registry proxy. Its scope, which has a token, comes only in a
+	// ShimRegistry message.
+	RegistryProxy bool `json:"registryProxy,omitempty"`
 }
 
 // AgentResume distinguishes continuing an existing agent session from restoring
@@ -212,6 +216,7 @@ const (
 	// (nil: no retry).
 	ShimSync = "sync"
 	// ShimRegistry gives the registry proxy its scope: Registry holds it.
+	// An error reply means the scope in force, if any, is unchanged.
 	ShimRegistry = "registry"
 )
 

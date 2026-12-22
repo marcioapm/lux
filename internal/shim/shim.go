@@ -104,10 +104,14 @@ type Shim struct {
 	// runDir holds the runner's socket, the output and the exit record:
 	// proto.ShimRunDir, but in tests.
 	runDir string
+	// registry is the registry proxy; nil without cfg.RegistryProxy. It
+	// listens on registryAddr and registrySocket (startRegistry).
+	registry                     *registryProxy
+	registryAddr, registrySocket string
 }
 
 func newShim(cfg proto.ShimConfig) *Shim {
-	return &Shim{
+	s := &Shim{
 		cfg:       cfg,
 		red:       NewRedactor(nil),
 		startCh:   make(chan proto.ShimMsg, 1),
@@ -119,7 +123,14 @@ func newShim(cfg proto.ShimConfig) *Shim {
 		initCh:    make(chan syscall.WaitStatus, 1),
 		srv:       servers{procs: map[string]*serverProc{}, started: map[string]int64{}, stopping: map[string]*serverProc{}},
 		runDir:    proto.ShimRunDir,
+
+		registryAddr:   fmt.Sprintf("127.0.0.1:%d", spec.RegistryProxyPort),
+		registrySocket: registrySocket,
 	}
+	if cfg.RegistryProxy {
+		s.registry = newRegistryProxy(s.red)
+	}
+	return s
 }
 
 // Main is the shim's entry point. It returns the process exit code.
@@ -191,11 +202,16 @@ func (s *Shim) run() int {
 	s.resolveGroups(user)
 	s.user = user // only this goroutine reads it before env is published
 	env := s.environment(start.Secrets)
+	// Before env is published: from then on an exec could take the port.
+	registryErr := s.startRegistry()
 	// Exec reads s.env, under the lock, as its sign that the workload's
 	// user and environment are ready.
 	s.mu.Lock()
 	s.env = env
 	s.mu.Unlock()
+	if registryErr != nil {
+		return s.fail("start-failed", registryErr.Error())
+	}
 	s.prepareVolumes()
 	if err := s.startPublish(); err != nil {
 		s.out.Event(proto.EvWarning, map[string]any{"message": "lux-shim publish: " + err.Error()})
@@ -494,6 +510,10 @@ func (s *Shim) handleConn(c net.Conn) {
 			select {
 			case s.syncCh <- m.Sync:
 			default:
+			}
+		case proto.ShimRegistry:
+			if err := s.setRegistryScope(m.Registry); err != nil {
+				reply.OK, reply.Error = false, err.Error()
 			}
 		case proto.ShimStream:
 			// The connection is the stream's from now on.
