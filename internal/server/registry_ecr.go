@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/credentials/processcreds"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	ecrtypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -155,11 +156,15 @@ func mintECR(ctx context.Context, api ecrAPI, in *sts.AssumeRoleInput) (tok Regi
 	return RegistryToken{User: user, Password: pass, Expires: *d.ExpiresAt}, creds.Expiration, nil
 }
 
-// ecrCallError is call's err. The SDK's error for an answer it could not
-// read quotes the answer, credentials and all, so that one is not wrapped.
+// ecrCallError is call's err. The SDK's errors for an answer, or the output
+// of a credential_process, that it could not read quote it, credentials and
+// all, so those are not wrapped.
 func ecrCallError(call string, err error) error {
 	if de := (*smithy.DeserializationError)(nil); errors.As(err, &de) {
 		return errors.New(call + ": the answer could not be read")
+	}
+	if pe := (*processcreds.ProviderError)(nil); errors.As(err, &pe) {
+		return errors.New(call + ": luxd's credential_process failed")
 	}
 	return fmt.Errorf("%s: %w", call, err)
 }
