@@ -111,7 +111,14 @@ are in the linked pages.
   privileged containers; nested containers are opt-in and still
   unprivileged ([Concepts](concepts.md)).
 - **Egress** is denied by default per Run, with nftables and a DNS stub;
-  the spec allows hosts ([The RunSpec](runspec.md)).
+  the spec allows hosts ([The RunSpec](runspec.md)). A Run with
+  `registry.access` also reaches the registry's host and its region's ECR
+  layer bucket, on TCP port 443. These rules match addresses, as `host:`
+  rules do, and AWS shares them among its customers: the workload itself
+  can also reach other S3 buckets and other registries served from them,
+  with credentials of its own, and can send data there. lux's token gives
+  it no access to those
+  ([a known limitation](runspec.md#network-egress)).
 - **Secrets** are never stored: luxd holds their values in memory from the
   submit or resume that supplied them, runners get them over their
   WebSocket, and output is redacted before it is written anywhere
@@ -155,7 +162,9 @@ are in the linked pages.
   hours, in the memory of luxd, lux-runner and lux-shim only, and travels
   in live WebSocket and unix-socket messages that are never stored or
   logged. luxd sends it only to the host holding the Run's current
-  placement, at that epoch. The workload reaches the registry through
+  placement, at that epoch. This rests on the trust between hosts: those
+  registered with tokens of the same tenant, or of the platform, trust one
+  another. The workload reaches the registry through
   lux-shim's proxy, which checks each request against the grant and adds
   the token on the way out; as with services, the shim is not dumpable.
   Ending the Run forgets the token but does not revoke it at AWS.

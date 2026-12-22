@@ -725,7 +725,12 @@ that holds the credential and forwards what the grant allows:
   blobs, tags or referrers are refused.
 - **Egress.** A Run with restricted egress needs no rule for it: lux also
   allows the registry's host and its region's ECR layer bucket, on port 443
-  only. They are not added to the Run's `network.egress`.
+  only. They are not added to the Run's `network.egress`. Like `host:`
+  rules, these match addresses, which AWS shares among its customers: the
+  workload itself can also reach other S3 buckets and other registries
+  served from them, with credentials of its own, and can send data there.
+  lux's token gives it no access to those. See the known limitation under
+  [Network egress](#network-egress).
 - **Hosts.** The Run is placed only on a host whose lux-runner has the
   registry proxy; until one is available it waits and its `stateReason`
   says so.
@@ -1679,7 +1684,9 @@ echo $LUX_SERVICE_TRACKER_API   # unix:/.lux/services/tracker-api.sock
 ## Network egress
 
 **Default deny.** A Run can reach only the CIDRs and hostnames in
-`network.egress`. A spec with no rules reaches nothing.
+`network.egress`. A spec with no rules reaches nothing. The one exception
+is a Run with [`registry.access`](#registry-access): it also reaches the
+registry's host and its region's ECR layer bucket, on TCP port 443.
 
 - **CIDRs** are allowed as written.
 - **Hostnames** are resolved by the runner (not the container) when the Run

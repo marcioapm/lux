@@ -558,10 +558,14 @@ a bot) chooses its own paths per Run; the operator sets only the most it
 may ever ask for. Without any integration, every Run carrying
 `registry.access` is refused (403 `registry_access_denied`).
 
-**Upgrade the hosts first.** Runs with a grant are placed only on hosts
-whose lux-runner and lux-shim have the registry proxy (the
+**Upgrade every luxd and the hosts first.** Runs with a grant are placed
+only on hosts whose lux-runner and lux-shim have the registry proxy (the
 `registry-proxy` capability): bring every host such Runs may use to this
-release before configuring the first integration, or they wait.
+release before configuring the first integration, or they wait. Every luxd
+on the same database must run it too: an older one places Runs with a
+grant on any host, without a proxy. If a runner is rolled back under a Run
+with a grant, the Run's proxy gets no further token and loses its extra
+egress until the Run is placed again.
 
 ```toml
 [registry.integrations.lux-gha]
