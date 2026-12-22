@@ -166,4 +166,7 @@ type egressState struct {
 	Interface    string            `json:"interface"`
 	Gateway      string            `json:"gateway"`
 	Rules        []spec.EgressRule `json:"rules"`
+	// HTTPS: hosts allowed on TCP port 443 besides Rules, for the registry
+	// proxy, which dials from the Run's network.
+	HTTPS []string `json:"https,omitempty"`
 }

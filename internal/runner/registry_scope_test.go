@@ -8,11 +8,13 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,7 +22,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/net/dns/dnsmessage"
 
+	"github.com/marcioapm/lux/internal/egress"
 	"github.com/marcioapm/lux/internal/proto"
 	"github.com/marcioapm/lux/internal/spec"
 )
@@ -420,4 +424,107 @@ func TestRegistryProxyNeedsGrantAndShim(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A Run with a grant and restricted egress may also reach the registry and
+// its region's layer bucket, on 443 only; its spec's rules are recorded as
+// they were, and a re-adopting runner applies the same. An unrestricted
+// Run, or one without a grant, gets nothing more.
+func TestRegistryEgress(t *testing.T) {
+	rules := []spec.EgressRule{{Host: "example.com"}}
+	hosts := []string{"123456789012.dkr.ecr.eu-west-1.amazonaws.com", "prod-eu-west-1-starport-layer-bucket.s3.eu-west-1.amazonaws.com",
+		"prod-eu-west-1-starport-layer-bucket.s3.dualstack.eu-west-1.amazonaws.com"}
+	for name, c := range map[string]struct {
+		grant, unrestricted bool
+		want                []string
+	}{
+		"restricted":           {true, false, hosts},
+		"unrestricted":         {true, true, nil},
+		"restricted, no grant": {false, false, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newReclaimRig(t, false)
+			script, err := os.ReadFile(g.bin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The Run's own bridge, on a gateway the DNS stub can bind.
+			writeFile(t, g.bin, strings.Replace(string(script), "lux0 10.88.0.1", bridgeName("run1")+" 127.0.1.9", 1))
+			g.r.shimRegistry = true
+			a := registryAssign()
+			a.Spec.Network = spec.Network{Unrestricted: c.unrestricted, Egress: rules}
+			if !c.grant {
+				a.Registry = nil
+			}
+			p := newPlacement(g.r, a, nil)
+			p.restoreState()
+			if _, err := p.setupNetwork(g.ctx, a.Spec); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.removeNetwork)
+			st, err := readRunState(p.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if registryHosts(proto.AssignRegistry{}) != nil {
+				t.Fatal("hosts for no registry")
+			}
+			if !slices.Equal(st.Egress.HTTPS, c.want) || !slices.Equal(st.Egress.Rules, rules) || !slices.Equal(st.Spec.Network.Egress, rules) {
+				t.Fatalf("egress %+v, spec's %+v", st.Egress, st.Spec.Network)
+			}
+			allowed := func() (got []string) {
+				for _, h := range append(slices.Clone(hosts), "s3.eu-west-1.amazonaws.com") {
+					if stubAllows(t, "127.0.1.9:"+strconv.Itoa(egress.StubPort), h) {
+						got = append(got, h)
+					}
+				}
+				return got
+			}
+			if c.unrestricted {
+				return // no stub: it resolves and reaches what it likes
+			}
+			if got := allowed(); !slices.Equal(got, c.want) {
+				t.Fatalf("the Run may look up %v, want %v", got, c.want)
+			}
+			// Re-applied from the state on disk, as at adoption.
+			if err := p.applyEgress(g.ctx, st.Egress); err != nil {
+				t.Fatal(err)
+			}
+			if got := allowed(); !slices.Equal(got, c.want) {
+				t.Fatalf("after adoption the Run may look up %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// stubAllows: the DNS stub at addr knows name (it answers anything but
+// refused; Unloaded resolves nothing).
+func stubAllows(t *testing.T, addr, name string) bool {
+	t.Helper()
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 7})
+	_ = b.StartQuestions()
+	_ = b.Question(dnsmessage.Question{Name: dnsmessage.MustNewName(name + "."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET})
+	q, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.Dial("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 1500)
+	if _, err = c.Write(q); err == nil {
+		var n int
+		if n, err = c.Read(buf); err == nil {
+			var h dnsmessage.Header
+			var p dnsmessage.Parser
+			if h, err = p.Start(buf[:n]); err == nil {
+				return h.RCode != dnsmessage.RCodeRefused
+			}
+		}
+	}
+	t.Fatal(err)
+	return false
 }
