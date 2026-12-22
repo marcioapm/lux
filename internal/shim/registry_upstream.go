@@ -121,7 +121,8 @@ func (f *registryFlight) finish() {
 	f.mu.Lock()
 	f.ended = true
 	f.watch.Stop()
-	if bodyUnread(f.in) {
+	unread := bodyUnread(f.in)
+	if unread {
 		// The transport may still be reading it; the connection closes.
 		_ = f.rc.SetReadDeadline(time.Unix(1, 0))
 	}
@@ -131,6 +132,11 @@ func (f *registryFlight) finish() {
 	}
 	f.cancel(nil)
 	f.mu.Unlock()
+	if unread {
+		// Waits for that read, else net/http clears the deadline under it.
+		// Not under f.mu: setScope waits for that with p.mu held.
+		_ = f.in.Body.Close()
+	}
 
 	f.p.mu.Lock()
 	delete(f.p.inflight, f)

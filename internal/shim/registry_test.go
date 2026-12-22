@@ -1006,6 +1006,28 @@ func TestRegistryProxyEarlyAnswer(t *testing.T) {
 	}
 }
 
+// The client neither sends the rest nor closes. Whether the transport is
+// reading the body as the handler returns is a race, hence the repetition.
+func TestRegistryProxyEarlyAnswerCloses(t *testing.T) {
+	f := newRegistryFakes(t)
+	f.handleECR(answerEarly(413))
+	for i := range 40 {
+		c, err := net.Dial("tcp", strings.TrimPrefix(f.url, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		fmt.Fprintf(c, "POST /v2/team/app/blobs/uploads/ HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nhello")
+		c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if b, err := io.ReadAll(c); err != nil || !strings.HasPrefix(string(b), "HTTP/1.1 413 ") {
+			t.Fatalf("connection %d not closed after %q: %v", i, b, err)
+		}
+		if n := f.inflight(); n != 0 {
+			t.Fatalf("connection %d: %d in flight", i, n)
+		}
+	}
+}
+
 func TestRegistryProxyListen(t *testing.T) {
 	f := newRegistryFakes(t)
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
