@@ -16,11 +16,12 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/credentials/processcreds"
 	ecrtypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	ststypes "github.com/aws/aws-sdk-go-v2/service/sts/types"
 	"github.com/aws/smithy-go"
+
+	"github.com/marcioapm/lux/internal/awsconfig/awsconfigtest"
 )
 
 const testPullRole = "arn:aws:iam::123456789012:role/lux-registry-pull"
@@ -215,12 +216,13 @@ func TestECRUnreadableAnswer(t *testing.T) {
 // Nor does its error for a credential_process whose output it could not
 // read, which quotes luxd's own keys.
 func TestECRCredentialProcessOutput(t *testing.T) {
-	_, unreadable := processcreds.NewProvider(`echo 'warning {"SecretAccessKey":"SENTINEL"}'`).Retrieve(t.Context())
-	if unreadable == nil || !strings.Contains(unreadable.Error(), "SENTINEL") {
-		t.Fatalf("the SDK's error does not quote the output: %v", unreadable)
+	awsconfigtest.CredentialProcess(t)
+	src := NewECRSource(ECRConfig{Region: "eu-west-1", PullRoleARN: testPullRole})
+	tok, err := src.Mint(t.Context(), "acme")
+	if tok != (RegistryToken{}) || err == nil || !strings.HasPrefix(err.Error(), "sts:AssumeRole: ") {
+		t.Fatalf("%+v %v", tok, err)
 	}
-	requireECRFails(t, func(f *fakeECR) { f.fail = fmt.Errorf("get credentials: %w", unreadable) },
-		"sts:AssumeRole: luxd's credential_process failed", "SENTINEL")
+	awsconfigtest.RequireHidden(t, err)
 }
 
 // A response without a token or its expiry is no token.
