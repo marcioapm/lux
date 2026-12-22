@@ -340,6 +340,13 @@ func TestRegistryProxyMount(t *testing.T) {
 			t.Errorf("from %s: forwarded %v", from, q)
 		}
 	}
+	form := "mount=" + testDigest + "&from=org/base/other"
+	for _, r := range [][3]string{{"POST", "", ""}, {"PATCH", "id1", "application/x-www-form-urlencoded"}} {
+		f.do(r[0], "/v2/team/app/blobs/uploads/"+r[1], form, "Content-Type", "application/x-www-form-urlencoded")
+		if ecr, _ := f.seen(); len(ecr) != 1 || ecr[0].Header.Get("Content-Type") != r[2] {
+			t.Errorf("%s of a form: forwarded %v, want Content-Type %q", r[0], ecr, r[2])
+		}
+	}
 }
 
 // Over HTTP/2 all uploads would share one TCP connection.

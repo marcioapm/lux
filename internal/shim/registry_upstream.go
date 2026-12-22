@@ -171,6 +171,10 @@ func (f *registryFlight) forward(w http.ResponseWriter, query string) {
 		Host:   s.host,
 		Header: pickHeaders(f.in.Header, registryRequestHeaders),
 	}
+	if f.route.kind == registryUploads {
+		// As a form, the body could name a mount the query check never saw.
+		out.Header.Del("Content-Type")
+	}
 	out.Header.Set("Authorization", s.authorization())
 	if f.in.Method != http.MethodGet && f.in.Method != http.MethodHead && f.in.ContentLength != 0 {
 		out.Body, out.ContentLength = &registryBody{f.in.Body, f}, f.in.ContentLength
