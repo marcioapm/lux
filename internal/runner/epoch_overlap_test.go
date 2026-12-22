@@ -158,7 +158,6 @@ func newRemovingFixture(t *testing.T) *finishFixture {
 	f := newFinishFixture(t)
 	f.serveUploads(t)
 	writeFile(t, f.bin+".holdrm", "")
-	t.Cleanup(f.releaseRemove)
 	f.release()
 	f.exitedAsSupervised(context.Background())
 	f.waitFile(t, f.bin+".removing")
@@ -677,7 +676,6 @@ func TestFencedStartingPlacementStopsItsStart(t *testing.T) {
 	f.r.placements = map[string]*placement{}
 	f.r.mu.Unlock()
 	writeFile(t, f.bin+".holdnet", "")
-	t.Cleanup(func() { _ = os.Remove(f.bin + ".holdnet") })
 	p2 := f.assignEpoch(t, 2)
 	f.waitFile(t, f.bin+".netcreating")
 	p2.markStale()

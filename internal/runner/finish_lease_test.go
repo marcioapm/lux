@@ -3,11 +3,14 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -162,12 +165,62 @@ esac
 		}
 	})
 	wg.Go(func() { r.heartbeatLoop(ctx) })
+	waitStarted := trackGoroutines(t, dir)
 	t.Cleanup(func() {
-		f.release()
+		// luxd answers until the placements have ended: they retry an
+		// unanswered report for ever.
+		f.releaseAll()
+		waitStarted()
 		cancel()
 		wg.Wait()
 	})
 	return f
+}
+
+// releaseAll ends every hold on the fake podman and luxd, so that each
+// placement can end.
+func (f *finishFixture) releaseAll() {
+	f.release()
+	for _, hold := range []string{".holdrm", ".holdnet", ".failvolrm"} {
+		_ = os.Remove(f.bin + hold)
+	}
+	f.mu.Lock()
+	f.holdObservation = ""
+	f.mu.Unlock()
+	f.ackHeld()
+}
+
+// trackGoroutines labels the test's goroutine with id, unique to the
+// fixture. Every goroutine started from it inherits the label, and so do
+// those they start: also the ones nothing else can wait for, such as a
+// fence's kill, which outlives its placement's done. The returned func, for
+// the fixture's cleanup, waits for all of them to return, and with them the
+// podman processes they run; it fails the test with their stacks if they
+// have not within 10 s. A time.AfterFunc callback (armReclaimKill) inherits
+// no label and is not waited for.
+func trackGoroutines(t *testing.T, id string) (wait func()) {
+	const key = "runner-test-fixture"
+	pprof.SetGoroutineLabels(pprof.WithLabels(context.Background(), pprof.Labels(key, id)))
+	label := fmt.Sprintf("%q:%q", key, id)
+	return func() {
+		t.Helper()
+		pprof.SetGoroutineLabels(context.Background())
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+			var profile strings.Builder
+			if err := pprof.Lookup("goroutine").WriteTo(&profile, 1); err != nil {
+				t.Error(err)
+				return
+			}
+			running := slices.DeleteFunc(strings.Split(profile.String(), "\n\n"), func(g string) bool { return !strings.Contains(g, label) })
+			if len(running) == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("goroutines the test started are still running:\n%s", strings.Join(running, "\n\n"))
+				return
+			}
+		}
+	}
 }
 
 func (f *finishFixture) release() { _ = os.WriteFile(f.bin+".release", nil, 0o600) }
