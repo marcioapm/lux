@@ -49,6 +49,9 @@ const (
 	// ShimCapOCIDefaults: the shim has ShimOCIDefaultsCmd, so the runner
 	// may register it as delegated nested Runs' precreate hook.
 	ShimCapOCIDefaults = "oci-defaults-v1"
+	// ShimCapRegistry: the shim knows ShimConfig.RegistryProxy and
+	// ShimRegistry, and writes EvRegistry.
+	ShimCapRegistry = "registry-v1"
 )
 
 // ShimOCIDefaultsCmd is `lux-shim oci-defaults MEMORY CPU_QUOTA CPU_PERIOD`,

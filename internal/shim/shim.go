@@ -639,7 +639,7 @@ func (s *Shim) stop(reason string, shorter time.Duration) {
 // Capabilities prints the shim features the runner probes for
 // (proto.ShimCapabilitiesCmd).
 func Capabilities(w io.Writer) int {
-	if err := json.NewEncoder(w).Encode([]string{proto.ShimCapReclaim, proto.ShimCapOCIDefaults}); err != nil {
+	if err := json.NewEncoder(w).Encode([]string{proto.ShimCapReclaim, proto.ShimCapOCIDefaults, proto.ShimCapRegistry}); err != nil {
 		return 1
 	}
 	return 0
