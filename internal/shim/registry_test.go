@@ -1003,41 +1003,117 @@ func TestRegistryProxyRescope(t *testing.T) {
 	}
 }
 
-// endingBody ends the request body just before a read deadline is set.
-type endingBody struct {
+// abortedWriter calls begin once, as the handler begins its answer, and end
+// before it sets a read deadline.
+type abortedWriter struct {
 	http.ResponseWriter
-	body io.Reader
+	begin, end func()
 }
 
-func (e *endingBody) SetReadDeadline(t time.Time) error {
-	io.Copy(io.Discard, e.body)
-	return http.NewResponseController(e.ResponseWriter).SetReadDeadline(t)
+func (a *abortedWriter) Unwrap() http.ResponseWriter { return a.ResponseWriter }
+
+func (a *abortedWriter) Header() http.Header {
+	if begin := a.begin; begin != nil {
+		a.begin = nil
+		begin()
+	}
+	return a.ResponseWriter.Header()
 }
 
+func (a *abortedWriter) SetReadDeadline(t time.Time) error {
+	a.end()
+	return http.NewResponseController(a.ResponseWriter).SetReadDeadline(t)
+}
+
+// An abort finds the request body unread, and the body ends before the read
+// deadline is set: that ends the context of every later request on the
+// connection. Without an abort the connection is kept.
 func TestRegistryProxyAbortAsTheBodyEnds(t *testing.T) {
-	for cause, status := range map[error]int{errRegistryRescoped: 403, errRegistryStalled: 504} {
-		p := newRegistryProxy(NewRedactor(nil))
-		if err := p.setScope(testRegistryScope()); err != nil {
-			t.Fatal(err)
-		}
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.NewResponseController(w).EnableFullDuplex()
-			r = trackBody(r)
-			f, _ := p.admit(&endingBody{w, r.Body}, r, registryRoute{name: "team/app"}, registryPush, "")
-			defer f.finish()
-			if r.Method == "POST" {
-				f.abort(cause)
-				if bodyUnread(r) {
-					t.Error("the body did not end during the abort")
-				}
+	f := newRegistryFakes(t)
+	for _, tc := range []struct {
+		what     string
+		upstream int // 0: aborted before it answers
+		location string
+		cause    error
+		status   int
+	}{
+		{"no answer, re-scoped", 0, "", errRegistryRescoped, 403},
+		{"no answer, stalled", 0, "", errRegistryStalled, 504},
+		{"401", 401, "", errRegistryRescoped, 503},
+		{"error passed on", 413, "", errRegistryRescoped, 413},
+		{"refused redirect", 302, "", errRegistryRescoped, 502},
+		{"refused Location", 202, "https://other.example.com/", errRegistryRescoped, 502},
+		{"streamed 2xx", 202, "", errRegistryRescoped, 202},
+	} {
+		f.handleECR(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "GET" {
+				return
 			}
-			f.fail(w, "registry", io.ErrUnexpectedEOF)
-		}))
-		post, get, err := postThenGet(t, strings.TrimPrefix(srv.URL, "http://"), "/", 5, 5, false)
-		if post.StatusCode != status || !post.Close {
-			t.Errorf("%v: %d, close %v, next %v %v", cause, post.StatusCode, post.Close, get, err)
+			io.ReadFull(r.Body, make([]byte, 5)) // the transport now waits for the rest
+			if tc.location != "" {
+				w.Header().Set("Location", tc.location)
+			}
+			answerEarly(tc.upstream)(w, r)
+		})
+		for _, abort := range []bool{true, false} {
+			if !abort && tc.upstream == 0 {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/abort=%v", tc.what, abort), func(t *testing.T) {
+				var c net.Conn // the client's
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.NewResponseController(w).EnableFullDuplex()
+					r = trackBody(r)
+					aw := &abortedWriter{ResponseWriter: w}
+					fl, _ := f.proxy.admit(aw, r, registryRoute{name: "team/app"}, registryPush, "")
+					defer fl.finish()
+					if r.Method == "PATCH" {
+						aw.end = func() {
+							io.WriteString(c, "world")
+							io.Copy(io.Discard, r.Body)
+							if bodyUnread(r) {
+								t.Error("the body did not end")
+							}
+						}
+						aw.begin = aw.end
+						if abort {
+							aw.begin = func() { fl.abort(tc.cause) }
+						}
+						if tc.upstream == 0 {
+							aw.Header()
+						}
+					}
+					fl.forward(aw, "")
+				}))
+				defer srv.Close()
+				var err error
+				c, err = net.Dial("tcp", srv.Listener.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(20 * time.Second))
+				br := bufio.NewReader(c)
+				send := func(req string) *http.Response {
+					t.Helper()
+					io.WriteString(c, req)
+					res, err := http.ReadResponse(br, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					io.Copy(io.Discard, res.Body)
+					return res
+				}
+				if res := send("PATCH / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhello"); res.StatusCode != tc.status || res.Close != abort {
+					t.Fatalf("%d, close %v", res.StatusCode, res.Close)
+				}
+				if !abort {
+					if res := send("GET / HTTP/1.1\r\nHost: x\r\n\r\n"); res.StatusCode != 200 {
+						t.Errorf("next on the connection: %d", res.StatusCode)
+					}
+				}
+			})
 		}
-		srv.Close()
 	}
 }
 

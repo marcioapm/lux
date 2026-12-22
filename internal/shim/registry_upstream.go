@@ -78,8 +78,9 @@ type registryFlight struct {
 
 // newRegistryFlight must be called with p.mu held.
 func newRegistryFlight(p *registryProxy, w http.ResponseWriter, r *http.Request, route registryRoute, action registryAction, from string) *registryFlight {
-	f := &registryFlight{p: p, scope: p.scope, route: route, action: action, from: from, in: r, rc: http.NewResponseController(w)}
+	f := &registryFlight{p: p, scope: p.scope, route: route, action: action, from: from, rc: http.NewResponseController(w)}
 	f.ctx, f.cancel = context.WithCancelCause(r.Context())
+	f.in = r.WithContext(f.ctx) // answerCloses looks for an abort there
 	f.watch = time.AfterFunc(p.stall, func() { f.abort(errRegistryStalled) })
 	f.watch.Stop()
 	return f
@@ -268,7 +269,7 @@ func (f *registryFlight) stream(w http.ResponseWriter, res *http.Response, h htt
 	for k, vs := range h {
 		w.Header()[k] = vs
 	}
-	if bodyUnread(f.in) {
+	if answerCloses(f.in) {
 		w.Header().Set("Connection", "close")
 	}
 	w.WriteHeader(res.StatusCode)
@@ -337,11 +338,6 @@ func (f *registryFlight) badGateway(w http.ResponseWriter, msg string) {
 
 // fail answers a request that got no response from what.
 func (f *registryFlight) fail(w http.ResponseWriter, what string, err error) {
-	if f.ctx.Err() != nil {
-		// The body may have ended while abort set its read deadline, which
-		// then ends the whole connection's context.
-		w.Header().Set("Connection", "close")
-	}
 	switch cause := context.Cause(f.ctx); {
 	case errors.Is(cause, errRegistryRescoped):
 		registryError(w, f.in, http.StatusForbidden, ociDenied, cause.Error())
@@ -372,4 +368,11 @@ func trackBody(r *http.Request) *http.Request {
 	b := &eofBody{ReadCloser: r.Body}
 	r.Body = b
 	return r.WithContext(context.WithValue(r.Context(), eofBodyKey{}, b))
+}
+
+// answerCloses: the answer to r must close the connection. Its body is
+// unread, or may have ended while abort set a read deadline, which then ends
+// the whole connection's context. In this order: abort cancels first.
+func answerCloses(r *http.Request) bool {
+	return bodyUnread(r) || r.Context().Err() != nil
 }

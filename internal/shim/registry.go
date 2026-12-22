@@ -296,7 +296,7 @@ func writeJSON(w http.ResponseWriter, r *http.Request, status int, b []byte) {
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
 	h.Set("Content-Length", strconv.Itoa(len(b)))
-	if bodyUnread(r) {
+	if answerCloses(r) {
 		h.Set("Connection", "close")
 	}
 	w.WriteHeader(status)
