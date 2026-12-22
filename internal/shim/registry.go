@@ -59,10 +59,14 @@ type registryProxy struct {
 }
 
 func newRegistryProxy(red *Redactor) *registryProxy {
+	roots, err := registryRoots(registryRootsPEM)
+	if err != nil {
+		panic(err) // the build is broken; never fall back to the system's
+	}
 	p := &registryProxy{
 		red:      red,
-		ecr:      registryTransport(),
-		s3:       registryTransport(),
+		ecr:      registryTransport(roots),
+		s3:       registryTransport(roots),
 		stall:    registryStall,
 		inflight: map[*registryFlight]struct{}{},
 	}

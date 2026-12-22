@@ -3,6 +3,7 @@ package shim
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,7 +14,7 @@ import (
 	"time"
 )
 
-func registryTransport() *http.Transport {
+func registryTransport(roots *x509.CertPool) *http.Transport {
 	return &http.Transport{
 		// As for services: straight out, under the Run's egress rules.
 		Proxy:                 nil,
@@ -23,7 +24,7 @@ func registryTransport() *http.Transport {
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
-		TLSClientConfig:       &tls.Config{},
+		TLSClientConfig:       &tls.Config{RootCAs: roots},
 		// Bodies pass as they are: a decoded one no longer has its digest.
 		DisableCompression: true,
 	}

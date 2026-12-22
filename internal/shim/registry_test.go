@@ -35,6 +35,7 @@ type registryFakes struct {
 	t     *testing.T
 	proxy *registryProxy
 	url   string // the proxy's
+	cert  tls.Certificate
 
 	mu       sync.Mutex
 	ecr, s3  http.HandlerFunc
@@ -45,9 +46,9 @@ type registryFakes struct {
 
 func newRegistryFakes(t *testing.T) *registryFakes {
 	t.Helper()
-	f := &registryFakes{t: t}
-	f.ecr, f.s3 = f.serveECR, f.serveS3
 	cert, roots := registryTestCert(t)
+	f := &registryFakes{t: t, cert: cert}
+	f.ecr, f.s3 = f.serveECR, f.serveS3
 	start := func(seen *[]*http.Request, h *http.HandlerFunc, h2 bool) string {
 		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			f.mu.Lock()
