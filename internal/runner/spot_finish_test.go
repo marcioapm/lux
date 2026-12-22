@@ -18,6 +18,10 @@ import (
 // (resumePolicy never), with an ephemeral volume beside its state volume.
 func spotFinishFixture(t *testing.T) *finishFixture {
 	t.Helper()
+	// Restored after the fixture's wait: placements read it.
+	old := releaseRetry
+	releaseRetry = 50 * time.Millisecond
+	t.Cleanup(func() { releaseRetry = old })
 	f := newFinishFixture(t)
 	f.serveUploads(t)
 	f.p.assign.Spec = spec.RunSpec{Spot: true, ResumePolicy: spec.ResumeNever}
@@ -33,9 +37,6 @@ func spotFinishFixture(t *testing.T) *finishFixture {
 	f.r.mounts.Store(scratch, scratchDir)
 	writeFile(t, filepath.Join(f.r.cfg.DataDir, "rt", proto.OutputFile(1)), `{"seq":1}`+"\n")
 	f.release()
-	old := releaseRetry
-	releaseRetry = 50 * time.Millisecond
-	t.Cleanup(func() { releaseRetry = old })
 	return f
 }
 
