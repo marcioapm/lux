@@ -12,11 +12,10 @@ func TestRegistryProxyPort(t *testing.T) {
 	for _, access := range []struct {
 		name     string
 		registry *Registry
-		refused  bool
 	}{
-		{"set", &Registry{Access: &RegistryAccess{Read: []string{"team/app"}}}, true},
-		{"empty lists", &Registry{Access: &RegistryAccess{Read: []string{}, Push: []string{}}}, true},
-		{"absent", nil, false},
+		{"set", &Registry{Access: &RegistryAccess{Read: []string{"team/app"}}}},
+		{"empty lists", &Registry{Access: &RegistryAccess{Read: []string{}, Push: []string{}}}},
+		{"absent", nil},
 	} {
 		for _, use := range []struct {
 			name, at string
@@ -31,7 +30,7 @@ func TestRegistryProxyPort(t *testing.T) {
 				sp := RunSpec{Image: Image{Ref: "alpine"}, Workload: Workload{Command: []string{"true"}, Servers: use.servers},
 					Network: Network{Ports: use.ports}, Registry: access.registry}
 				err := sp.Normalize(BuiltinDefaults)
-				if !access.refused || use.at == "" {
+				if access.registry == nil || use.at == "" {
 					if err != nil {
 						t.Fatal(err)
 					}
