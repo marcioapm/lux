@@ -63,13 +63,24 @@ func TestHTTPSHosts(t *testing.T) {
 	if rc, _ := ask(t, f, "lux3", reg); rc != dnsmessage.RCodeRefused {
 		t.Errorf("lux3's lookup of %s: %v", reg, rc)
 	}
+	// A Run applied once the name is resolved gets the addresses known.
+	apply("lux4", "127.0.1.4", nil, layers)
+	if got := k.send(tcpTo("lux4", addrs[layers], 443), true); got != "accept" {
+		t.Errorf("lux4 to an address resolved before it: %s", got)
+	}
 	// New addresses reach both sets, and removal leaves nothing behind.
-	addrs[reg] = "203.0.113.9"
+	addrs[reg], addrs[layers] = "203.0.113.9", "203.0.113.10"
 	f.refresh(context.Background())
+	for _, iface := range []string{"lux1", "lux4"} {
+		if got := k.send(tcpTo(iface, addrs[layers], 443), true); got != "accept" {
+			t.Errorf("%s to the layer host's new address: %s", iface, got)
+		}
+	}
 	if a, b := k.send(tcpTo("lux1", addrs[reg], 443), true), k.send(tcpTo("lux1", addrs[reg], 80), true); a != "accept" || b != "drop" {
 		t.Errorf("a new address: 443 %s, 80 %s", a, b)
 	}
 	f.Remove("lux1")
+	f.Remove("lux4")
 	if k.st.sets[httpsName("lux1")] != nil || f.resolved[layers] != nil {
 		t.Error("lux1's https set or names outlive it")
 	}

@@ -129,16 +129,22 @@ func TestRegistryAskAnswered(t *testing.T) {
 
 	// A new revision is another token under the new lists' policy.
 	execSQL(t, s, ctx, `UPDATE runs SET registry_access = '{"read":["widgets/*"],"push":[]}', registry_access_revision = 1 WHERE id = 'granted'`)
-	if err := s.dropRegistryTokens(ctx); err != nil || len(s.access.held()) != 0 {
-		t.Fatalf("kept a superseded revision's token: %v", err)
+	last := time.Now() // no storage reapers
+	if s.reapOnce(ctx, &last); len(s.access.held()) != 0 {
+		t.Fatal("kept a superseded revision's token")
 	}
 	if sc := ask("h1", "granted", 2, proto.AskRenew); sc == nil || sc.Revision != 1 || sc.Token != "access-token-pw-4" || !strings.Contains(src.policies[3], "acme/widgets/*") {
 		t.Fatalf("revision 1: %v", sc)
 	}
-	// One that ends while its token is minted gets no answer.
-	src.during = func() { execSQL(t, s, ctx, `UPDATE placements SET state = 'exited' WHERE id = 'granted-2'`) }
+	// One whose grant changes while its token is minted gets no answer, nor
+	// does one that ends.
+	src.during = func() { execSQL(t, s, ctx, `UPDATE runs SET registry_access_revision = 3 WHERE id = 'granted'`) }
 	execSQL(t, s, ctx, `UPDATE runs SET registry_access_revision = 2 WHERE id = 'granted'`)
 	if sc := ask("h1", "granted", 2, proto.AskRenew); sc != nil || src.mints() != 5 {
+		t.Fatalf("revised during its mint: %v", sc)
+	}
+	src.during = func() { execSQL(t, s, ctx, `UPDATE placements SET state = 'exited' WHERE id = 'granted-2'`) }
+	if sc := ask("h1", "granted", 2, proto.AskRenew); sc != nil || src.mints() != 6 {
 		t.Fatalf("ended during its mint: %v", sc)
 	}
 	if err := s.dropRegistryTokens(ctx); err != nil || len(s.access.held()) != 0 {

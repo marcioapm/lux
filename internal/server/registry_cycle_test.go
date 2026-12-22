@@ -124,6 +124,9 @@ func TestRegistryGrantCycle(t *testing.T) {
 	if st, _ := state(run); st == StateScheduled {
 		t.Fatal("still placed on a runner without the capability")
 	}
+	if why := queryOne[string](t, s, `SELECT exit_reason FROM placements WHERE run_id = $1`, run); why != registryProxyGone {
+		t.Fatalf("its placement ended for %q", why)
+	}
 
 	// An operator cannot choose such a host for it either.
 	host := "h1"

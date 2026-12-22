@@ -265,6 +265,12 @@ func TestRegistryTokenRefused(t *testing.T) {
 		if mustToken(t, m, k, true); src.mints() != 3 {
 			t.Fatalf("%d mints a minute later, want 3", src.mints())
 		}
+		// The limit is the Run's: a new revision does not lift it.
+		revised := tokenKey("r1", 1, 1)
+		mustToken(t, m, revised, false)
+		if mustToken(t, m, revised, true); src.mints() != 4 {
+			t.Fatalf("%d mints after a new revision's, want 4", src.mints())
+		}
 	})
 }
 

@@ -346,16 +346,24 @@ func TestRegistryScopeLifecycle(t *testing.T) {
 	again.mounts.Store(runtimeVolume("run1"), g.rt)
 	again.readopt(g.ctx)
 	// Connected only now, as Run does: the ask made before is not lost.
-	asks = wsLuxd(t, again, answer)
+	// Every ask gets the same token, as from luxd's cache: the keeper's own
+	// and the repeat on Welcome can both go out.
+	asks = wsLuxd(t, again, func(_ int, ask proto.Frame) []proto.Frame { return answer(1, ask) })
 	again.onWelcome(g.ctx, proto.Welcome{Live: []proto.LivePlacement{{RunID: "run1", Epoch: 2}}})
 	if why := awaitAsk(t, asks, 2); why != proto.AskAdopt {
 		t.Fatalf("asked for %q at adoption", why)
 	}
 	eventually(t, "the re-adopted placement's shim got no scope", func() bool { return len(shim.scopes()) == 3 })
-	select {
-	case f := <-asks:
-		t.Fatalf("asked again: %s", f.Data)
-	case <-time.After(300 * time.Millisecond):
+	for quiet := time.After(300 * time.Millisecond); quiet != nil; {
+		select {
+		case f := <-asks:
+			var a proto.RegistryAsk
+			if json.Unmarshal(f.Data, &a) != nil || a.Reason != proto.AskAdopt {
+				t.Fatalf("asked again: %s", f.Data)
+			}
+		case <-quiet:
+			quiet = nil
+		}
 	}
 	if got, want := shim.scopes(), []string{token + "-1", token + "-2", token + "-1"}; !slices.Equal(got, want) {
 		t.Fatalf("the shim got %v, want %v", got, want)
@@ -392,6 +400,31 @@ func TestRegistryScopeLifecycle(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// A Welcome wakes the keeper of an unanswered ask, and no other.
+func TestWelcomeRepeatsRegistryAsks(t *testing.T) {
+	r := &Runner{log: slog.New(slog.DiscardHandler), placements: map[string]*placement{}, hbNow: make(chan struct{}, 1)}
+	give := func(*proto.RegistryScope) error { return nil }
+	var live []proto.LivePlacement
+	for _, run := range []string{"unanswered", "answered"} {
+		p := newPlacement(r, proto.Assign{RunID: run, Epoch: 1}, nil)
+		p.phase, p.registry = "running", newScopeKeeper(proto.AskStart, nil, give)
+		r.placements[run] = p
+		live = append(live, proto.LivePlacement{RunID: run, Epoch: 1})
+	}
+	answered := r.placements["answered"].registry
+	if _, err := answered.take(keptScope(0, "tok-1", 12*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	<-answered.wake
+	r.onWelcome(t.Context(), proto.Welcome{Live: live})
+	if n := len(r.placements["unanswered"].registry.wake); n != 1 {
+		t.Errorf("%d wake-ups for the unanswered ask, want 1", n)
+	}
+	if n := len(answered.wake); n != 0 {
+		t.Errorf("%d wake-ups for the answered one", n)
+	}
 }
 
 // Without the grant, or without a shim that serves the proxy, the shim is
