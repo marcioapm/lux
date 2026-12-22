@@ -124,8 +124,9 @@ func newShim(cfg proto.ShimConfig) *Shim {
 		srv:       servers{procs: map[string]*serverProc{}, started: map[string]int64{}, stopping: map[string]*serverProc{}},
 		runDir:    proto.ShimRunDir,
 
-		registryAddr:   fmt.Sprintf("127.0.0.1:%d", spec.RegistryProxyPort),
-		registrySocket: registrySocket,
+		registryAddr: fmt.Sprintf("127.0.0.1:%d", spec.RegistryProxyPort),
+		// No service's socket: a service's name cannot start with a dot.
+		registrySocket: filepath.Join(proto.ShimServicesDir, ".registry.sock"),
 	}
 	if cfg.RegistryProxy {
 		s.registry = newRegistryProxy(s.red)

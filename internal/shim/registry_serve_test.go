@@ -46,12 +46,11 @@ func inShimProcess(t *testing.T) bool {
 	return false
 }
 
-// runningShim is a whole shim, from its config file to its exit record,
-// with the runner's side of its socket.
+// runningShim is a whole shim, from its config to its exit record, with
+// the runner's side of its socket.
 type runningShim struct {
 	*Shim
 	t    *testing.T
-	dir  string
 	conn net.Conn
 	r    *bufio.Reader
 	code chan int
@@ -66,27 +65,16 @@ func startShim(t *testing.T, registry bool, setup func(*Shim)) *runningShim {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	b, err := json.Marshal(proto.ShimConfig{
+	s := newShim(proto.ShimConfig{
 		RunID: "r1", Epoch: 1, Adapter: "generic", Workdir: dir, GraceSec: 1, RegistryProxy: registry,
 		Init:    "[ -S .registry.sock ] && touch socket-at-init; touch init; while [ -e init ] && ! [ -e go ]; do sleep 0.02; done",
 		Command: []string{"sh", "-c", "touch workload; exec sleep 50"},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var cfg proto.ShimConfig
-	if err := json.Unmarshal(b, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	s := newShim(cfg)
 	s.runDir, s.registrySocket, s.registryAddr = dir, filepath.Join(dir, ".registry.sock"), reservedAddr(t)
 	if setup != nil {
 		setup(s)
 	}
-	rs := &runningShim{Shim: s, t: t, dir: dir, code: make(chan int, 1)}
+	rs := &runningShim{Shim: s, t: t, code: make(chan int, 1)}
 	go func() { rs.code <- s.run() }()
 	waitFor(t, func() bool { rs.conn, err = net.Dial("unix", s.socket()); return err == nil }, "no shim socket")
 	rs.conn.SetDeadline(time.Now().Add(50 * time.Second))
@@ -95,7 +83,7 @@ func startShim(t *testing.T, registry bool, setup func(*Shim)) *runningShim {
 }
 
 func (rs *runningShim) exists(name string) bool {
-	_, err := os.Lstat(filepath.Join(rs.dir, name))
+	_, err := os.Lstat(filepath.Join(rs.runDir, name))
 	return err == nil
 }
 
@@ -137,8 +125,8 @@ func scopeMsg(s registryScope) proto.ShimMsg {
 // get asks the proxy on each of its listeners, which must agree.
 func (rs *runningShim) get(path string) (status int, body string) {
 	rs.t.Helper()
-	for i, network := range []string{"tcp", "unix"} {
-		addr := map[string]string{"tcp": rs.registryAddr, "unix": rs.registrySocket}[network]
+	for i, at := range [][2]string{{"tcp", rs.registryAddr}, {"unix", rs.registrySocket}} {
+		network, addr := at[0], at[1]
 		c := http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, network, addr)
@@ -179,7 +167,7 @@ func (rs *runningShim) end() (proto.ExitInfo, string) {
 		rs.t.Error("the shim left its socket behind")
 	}
 	var output string
-	err := filepath.WalkDir(rs.dir, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(rs.runDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || !d.Type().IsRegular() {
 			return err
 		}
@@ -191,7 +179,7 @@ func (rs *runningShim) end() (proto.ExitInfo, string) {
 		return nil
 	})
 	var info proto.ExitInfo
-	if jerr := json.Unmarshal([]byte(readFile(rs.t, filepath.Join(rs.dir, proto.ExitFile(1)))), &info); err != nil || jerr != nil {
+	if jerr := json.Unmarshal([]byte(readFile(rs.t, filepath.Join(rs.runDir, proto.ExitFile(1)))), &info); err != nil || jerr != nil {
 		rs.t.Fatal(err, jerr)
 	}
 	return info, output
@@ -200,8 +188,7 @@ func (rs *runningShim) end() (proto.ExitInfo, string) {
 // finish lets the workload start, then stops it.
 func (rs *runningShim) finish() (output string) {
 	rs.t.Helper()
-	waitFor(rs.t, func() bool { return rs.exists("init") }, "init never ran")
-	if err := os.WriteFile(filepath.Join(rs.dir, "go"), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(rs.runDir, "go"), nil, 0o600); err != nil {
 		rs.t.Fatal(err)
 	}
 	waitFor(rs.t, func() bool { return rs.exists("workload") }, "the workload never started")
@@ -435,7 +422,7 @@ func TestShimRegistryRefusedToken(t *testing.T) {
 	}
 	rs.out.mu.Unlock()
 	const event = `"event":{"data":{"phase":"refused","revision":7},"type":"lux.registry"}`
-	path := filepath.Join(rs.dir, proto.OutputFile(1))
+	path := filepath.Join(rs.runDir, proto.OutputFile(1))
 	waitFor(t, func() bool { return strings.Contains(readFile(t, path), event) }, "no event")
 	if output := rs.finish(); strings.Count(output, proto.EvRegistry) != 1 {
 		t.Errorf("want one %s event: %s", proto.EvRegistry, output)

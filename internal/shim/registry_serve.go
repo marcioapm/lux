@@ -2,14 +2,9 @@ package shim
 
 import (
 	"errors"
-	"path/filepath"
 
 	"github.com/marcioapm/lux/internal/proto"
 )
-
-// registrySocket is the registry proxy's socket. A service's name cannot
-// start with a dot, so no service's socket has this path.
-var registrySocket = filepath.Join(proto.ShimServicesDir, ".registry.sock")
 
 // startRegistry serves the registry proxy, if the Run has one, to the
 // workload user.
