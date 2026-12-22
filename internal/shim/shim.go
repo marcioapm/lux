@@ -101,6 +101,25 @@ type Shim struct {
 	workCgroup *os.File
 	// oomStop ends the OOM-kill watcher after a last poll (startOOMWatch).
 	oomStop func()
+	// runDir holds the runner's socket, the output and the exit record:
+	// proto.ShimRunDir, but in tests.
+	runDir string
+}
+
+func newShim(cfg proto.ShimConfig) *Shim {
+	return &Shim{
+		cfg:       cfg,
+		red:       NewRedactor(nil),
+		startCh:   make(chan proto.ShimMsg, 1),
+		syncCh:    make(chan *proto.SyncArgs, 1),
+		delivered: map[string]bool{},
+		streams:   map[int]chan syscall.WaitStatus{},
+		groups:    map[int]bool{},
+		exitCh:    make(chan syscall.WaitStatus, 1),
+		initCh:    make(chan syscall.WaitStatus, 1),
+		srv:       servers{procs: map[string]*serverProc{}, started: map[string]int64{}, stopping: map[string]*serverProc{}},
+		runDir:    proto.ShimRunDir,
+	}
 }
 
 // Main is the shim's entry point. It returns the process exit code.
@@ -122,23 +141,11 @@ func Main() int {
 		fmt.Fprintln(os.Stderr, "lux-shim: PR_SET_DUMPABLE:", err)
 		return 125
 	}
-	s := &Shim{
-		cfg:       cfg,
-		red:       NewRedactor(nil),
-		startCh:   make(chan proto.ShimMsg, 1),
-		syncCh:    make(chan *proto.SyncArgs, 1),
-		delivered: map[string]bool{},
-		streams:   map[int]chan syscall.WaitStatus{},
-		groups:    map[int]bool{},
-		exitCh:    make(chan syscall.WaitStatus, 1),
-		initCh:    make(chan syscall.WaitStatus, 1),
-		srv:       servers{procs: map[string]*serverProc{}, started: map[string]int64{}, stopping: map[string]*serverProc{}},
-	}
-	return s.run()
+	return newShim(cfg).run()
 }
 
 func (s *Shim) run() int {
-	out, err := OpenOutput(filepath.Join(proto.ShimRunDir, proto.OutputFile(s.cfg.Epoch)), s.red)
+	out, err := OpenOutput(filepath.Join(s.runDir, proto.OutputFile(s.cfg.Epoch)), s.red)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "lux-shim: output:", err)
 		return 125
@@ -323,11 +330,11 @@ func (s *Shim) finish(info proto.ExitInfo) int {
 	info.LastSeq = s.out.Seq()
 	info.MemoryOOM = s.placementMemoryOOM(cgroupRoot)
 	b, _ := json.Marshal(info)
-	path := filepath.Join(proto.ShimRunDir, proto.ExitFile(s.cfg.Epoch))
+	path := filepath.Join(s.runDir, proto.ExitFile(s.cfg.Epoch))
 	_ = os.WriteFile(path+".tmp", b, 0o644)
 	_ = os.Rename(path+".tmp", path)
-	os.Remove(proto.ShimSocket)
-	os.Remove(proto.ShimPublishSocket)
+	os.Remove(s.socket())
+	os.Remove(filepath.Join(s.runDir, filepath.Base(proto.ShimPublishSocket)))
 	return info.ExitCode
 }
 
@@ -413,15 +420,18 @@ func (s *Shim) killGroup(pgid int, sig syscall.Signal) {
 	}
 }
 
+// socket is where the runner connects: proto.ShimSocket.
+func (s *Shim) socket() string { return filepath.Join(s.runDir, filepath.Base(proto.ShimSocket)) }
+
 func (s *Shim) listen() (net.Listener, error) {
-	os.Remove(proto.ShimSocket)
-	ln, err := net.Listen("unix", proto.ShimSocket)
+	os.Remove(s.socket())
+	ln, err := net.Listen("unix", s.socket())
 	if err != nil {
 		return nil, err
 	}
 	// Only root in the container (the shim, and the runner through the
 	// idmapped mount) may connect; the workload runs as another user.
-	_ = os.Chmod(proto.ShimSocket, 0o600)
+	_ = os.Chmod(s.socket(), 0o600)
 	return ln, nil
 }
 
