@@ -558,10 +558,10 @@ a bot) chooses its own paths per Run; the operator sets only the most it
 may ever ask for. Without any integration, every Run carrying
 `registry.access` is refused (403 `registry_access_denied`).
 
-**This release only validates and records grants.** No credential is
-minted or delivered to containers, and luxd makes no AWS call for them;
-the container role is named now so that grants can be checked against
-it, and is used in a later release.
+**Upgrade the hosts first.** Runs with a grant are placed only on hosts
+whose lux-runner and lux-shim have the registry proxy (the
+`registry-proxy` capability): bring every host such Runs may use to this
+release before configuring the first integration, or they wait.
 
 ```toml
 [registry.integrations.lux-gha]
@@ -583,10 +583,46 @@ container_role_arn = "arn:aws:iam::<account>:role/<name>"
 the same, e.g. `{"lux-gha":{"service_account_id":"sa_…","repo_prefix":"lux-gha/acme","read":["acme/*"],"push":[],"container_role_arn":"arn:aws:iam::…"}}`.
 The region is `[registry.ecr] region`; the host, `[registry] host`.
 
+**What luxd does with a grant.** For each placement of a Run whose grant
+is not empty, luxd assumes `container_role_arn` with its own credentials,
+for 15 minutes, with a session policy that allows exactly the grant's
+paths and denies the rest, and calls `ecr:GetAuthorizationToken`. The
+token lasts until the expiry ECR gives it, about 12 hours, whatever the
+session's. The role therefore needs:
+
+- a **trust policy** that lets luxd's own identity call `sts:AssumeRole`,
+  and only that: luxd sends no session tags, so no `sts:TagSession`;
+- **permissions** covering every integration that uses it:
+  `ecr:GetAuthorizationToken` on `*`, and on
+  `repository/<repo_prefix>/*` the read actions `ecr:BatchGetImage`,
+  `ecr:GetDownloadUrlForLayer`, `ecr:BatchCheckLayerAvailability`, and for
+  pushes `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`,
+  `ecr:CompleteLayerUpload`, `ecr:PutImage`. A session gets the
+  intersection of these and its policy.
+
+luxd's own identity needs `sts:AssumeRole` on the role.
+
+**Delivery.** The runner asks for the token over its WebSocket once a
+placement's shim is up, after its own restart, 30 to 40 minutes before
+the token expires, and when the registry refuses it; luxd answers only
+the host that has the Run's current placement. The token is held in the
+memory of luxd, lux-runner and lux-shim, never on a disk or in the
+database. A host on the polling fallback cannot receive it: its Runs'
+proxies keep answering 503. luxd logs `registry scope sent`, or
+`registry scope not sent` with why (a failed `AssumeRole`, an integration
+removed, a grant outside today's ceiling); the runner keeps asking, with
+pauses of up to 5 minutes.
+
+**Extra egress.** In a Run with a grant and restricted egress, the runner
+also allows TCP port 443 to the registry's host and to
+`prod-<region>-starport-layer-bucket.s3.<region>.amazonaws.com` (and its
+`.s3.dualstack.` form), where ECR sends blob downloads. A host firewall
+or proxy of your own must allow the same.
+
 Integrations alone need only `[registry] provider = "ecr"`, `host` and
 `[registry.ecr] region`. `[[registry.grants]]` and `pull_role_arn` are
 needed only for [pull credentials](#registry-pull-credentials): without
-grants, luxd mints nothing and pulls Runs' images exactly as with no
+grants, luxd mints no pull credential and pulls Runs' images exactly as with no
 `[registry]` at all. With grants, the pull side is unchanged by
 integrations. A `pull_role_arn` set without grants is still validated,
 but unused. Integrations support the `aws` partition only: a China
@@ -608,7 +644,9 @@ A Run's grant is fixed when it is submitted, with the tenant and service
 account that submitted it and a revision (0); later changes to the
 ceiling do not rewrite recorded grants. Removing an integration refuses
 new grants from its account, and so does narrowing it for paths now
-outside: an `Idempotency-Key` replay of an earlier submit is checked
+outside. A Run already granted what the ceiling no longer covers gets no
+further token; one it already has works until it expires. A replay is held
+to the same: an `Idempotency-Key` replay of an earlier submit is checked
 against the current ceiling too, and gets 403 rather than the Run it made
 ([the RunSpec](runspec.md#registry-access)).
 

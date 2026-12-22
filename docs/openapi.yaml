@@ -2748,7 +2748,7 @@ components:
       properties:
         access:
           $ref: "#/components/schemas/RegistryAccess"
-          description: "The repository paths this Run may read and push, relative to its integration's repository prefix. Only a service account with an operator-configured ceiling may set it, and only within that ceiling. Omitted: no registry grant (the Run behaves as before). Recorded and validated only: no credential reaches the container yet."
+          description: "The repository paths this Run may read and push, relative to its integration's repository prefix. Only a service account with an operator-configured ceiling may set it, and only within that ceiling. Omitted: no registry grant (the Run behaves as before). The Run gets a registry proxy at $LUX_REGISTRY (127.0.0.1:40999) that allows exactly these paths; no credential reaches the container."
       type: object
     RegistryAccess:
       additionalProperties: false

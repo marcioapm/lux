@@ -149,6 +149,17 @@ are in the linked pages.
   input waits (at most 10 seconds) behind its own assignment while that
   waits for a token; another tenant's Runs never wait for it.
 
+- **Tokens of Runs' registry grants** (`registry.access`): luxd assumes the
+  integration's container role under a session policy of exactly the
+  grant's paths, so the token itself can do no more. It lives about 12
+  hours, in the memory of luxd, lux-runner and lux-shim only, and travels
+  in live WebSocket and unix-socket messages that are never stored or
+  logged. luxd sends it only to the host holding the Run's current
+  placement, at that epoch. The workload reaches the registry through
+  lux-shim's proxy, which checks each request against the grant and adds
+  the token on the way out; as with services, the shim is not dumpable.
+  Ending the Run forgets the token but does not revoke it at AWS.
+
 ## Previews
 
 Servers can be reached at `https://<hostname>`, a name under the preview
