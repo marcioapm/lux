@@ -20,6 +20,12 @@ func (s *Shim) startRegistry() error {
 	return s.registry.listen(s.registryAddr, s.registrySocket, s.user.uid, s.user.gid)
 }
 
+// registryRefused records that the registry refused the scope's token. In
+// a goroutine: a request calls it, and the output may be blocked on disk.
+func (s *Shim) registryRefused(revision int) {
+	go s.out.Event(proto.EvRegistry, map[string]any{"phase": "refused", "revision": revision})
+}
+
 // setRegistryScope puts the runner's scope in force. On an error, which
 // never has the token, the one before it stays.
 func (s *Shim) setRegistryScope(r *proto.RegistryScope) error {

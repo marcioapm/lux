@@ -129,6 +129,7 @@ func newShim(cfg proto.ShimConfig) *Shim {
 	}
 	if cfg.RegistryProxy {
 		s.registry = newRegistryProxy(s.red)
+		s.registry.onUnauthorized = s.registryRefused
 	}
 	return s
 }

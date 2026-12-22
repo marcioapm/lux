@@ -371,3 +371,36 @@ func TestShimRegistryAddresses(t *testing.T) {
 		t.Error("a proxy without the flag")
 	}
 }
+
+func TestShimRegistryRefusedToken(t *testing.T) {
+	if !inShimProcess(t) {
+		return
+	}
+	f := newRegistryFakes(t)
+	f.handleECR(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, r.Header.Get("Authorization")+testRegistryToken, http.StatusUnauthorized)
+	})
+	rs := startShim(t, true, func(s *Shim) { s.registry.ecr, s.registry.s3 = f.proxy.ecr, f.proxy.s3 })
+	scope := testRegistryScope()
+	scope.revision = 7
+	rs.accept("scope", scope)
+	rs.start()
+
+	// With the output blocked, requests are still answered.
+	rs.out.mu.Lock()
+	for range 2 {
+		if status, _ := rs.get("/v2/team/app/manifests/v1"); status != 503 {
+			t.Errorf("refused token: %d", status)
+		}
+	}
+	if ecr, _ := f.seen(); len(ecr) != 4 {
+		t.Errorf("%d requests reached the registry, want 4", len(ecr))
+	}
+	rs.out.mu.Unlock()
+	const event = `"event":{"data":{"phase":"refused","revision":7},"type":"lux.registry"}`
+	path := filepath.Join(rs.dir, proto.OutputFile(1))
+	waitFor(t, func() bool { return strings.Contains(readFile(t, path), event) }, "no event")
+	if output := rs.finish(); strings.Count(output, proto.EvRegistry) != 1 {
+		t.Errorf("want one %s event: %s", proto.EvRegistry, output)
+	}
+}

@@ -329,6 +329,10 @@ const (
 	// naming the server: {"phase": "start"|"exit", "gen", "pid"?,
 	// "exitCode"?, "error"?}.
 	EvServer = "lux.server"
+	// EvRegistry: the registry refused the token of the scope with this
+	// revision: {"phase": "refused", "revision"}. At most once per
+	// ShimRegistry accepted, so again if a renewed token is refused too.
+	EvRegistry = "lux.registry"
 )
 
 // MaxCompactionSummary caps lux.compacted's summary, in bytes.
