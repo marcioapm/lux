@@ -84,6 +84,23 @@ const (
 	// publish), its blob on the host. Acked; Ack.Refused means luxd will
 	// never ask for the blob.
 	MsgArtifactPublished = "artifact.published"
+	// MsgRegistryAsk (a RegistryAsk) asks for the frame's placement's
+	// registry scope. Live, over the WebSocket only: luxd answers with
+	// MsgRegistryScope, or not at all, and the runner asks again.
+	MsgRegistryAsk = "registry.ask"
+)
+
+// RegistryAsk is why a runner asks for a placement's registry scope: one
+// of the AskXxx reasons.
+type RegistryAsk struct {
+	Reason string `json:"reason"`
+}
+
+const (
+	AskStart   = "start"   // the placement's shim has started
+	AskAdopt   = "adopt"   // a restarted runner re-adopted it, without its scope
+	AskRenew   = "renew"   // its token is close to its expiry
+	AskRefused = "refused" // the registry refused its token: luxd mints anew
 )
 
 type Hello struct {

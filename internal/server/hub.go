@@ -344,6 +344,7 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 	// A runner gone without a FIN or RST is otherwise noticed only by TCP
 	// keepalive, minutes later, holding its hub slot and socket meanwhile.
 	silence := runnerSilence(welcome.LeaseSeconds)
+	asks := make(chan struct{}, maxRegistryAsks)
 	for {
 		var f proto.Frame
 		if silent, err := readFrameWithin(ctx, ws, &f, silence); err != nil {
@@ -365,6 +366,14 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 			}
 			_ = json.Unmarshal(f.Data, &ref)
 			s.hub.route(ref.SubID, f)
+		case proto.MsgRegistryAsk:
+			// Off the read loop: a mint takes seconds.
+			select {
+			case asks <- struct{}{}:
+				go func() { defer func() { <-asks }(); s.answerRegistryAsk(ctx, c.hostID, f) }()
+			default:
+				s.log.Warn("registry scope not sent", "host", c.hostID, "why", "too many asks at once")
+			}
 		default:
 			reply := s.handleReport(ctx, c.hostID, f)
 			select {

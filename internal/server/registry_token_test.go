@@ -64,7 +64,9 @@ type fakeAccessSource struct {
 	fail     error
 	gate     chan struct{}
 	policies []string
+	roles    []string
 	runs     []string
+	during   func() // called by each mint, if set
 	running  int
 	most     int
 }
@@ -72,11 +74,15 @@ type fakeAccessSource struct {
 func (f *fakeAccessSource) MintAccess(ctx context.Context, runID, role string, policy []byte) (RegistryToken, error) {
 	f.mu.Lock()
 	f.runs, f.policies = append(f.runs, runID), append(f.policies, string(policy))
+	f.roles = append(f.roles, role)
 	n, gate, fail := len(f.runs), f.gate, f.fail
 	f.running++
 	f.most = max(f.most, f.running)
 	f.mu.Unlock()
 	defer func() { f.mu.Lock(); f.running--; f.mu.Unlock() }()
+	if f.during != nil {
+		f.during()
+	}
 	if gate != nil {
 		select {
 		case <-gate:
