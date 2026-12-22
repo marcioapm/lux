@@ -13,7 +13,7 @@ import (
 
 const (
 	registryStreamSize = 1 << 30
-	registryStreamHeap = 32 << 20
+	registryStreamHeap = 16 << 20
 )
 
 // generated reads as size bytes that differ from block to block. After the
