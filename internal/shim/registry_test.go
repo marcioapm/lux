@@ -829,6 +829,44 @@ func TestRegistryProxyRescope(t *testing.T) {
 	}
 }
 
+// endingBody ends the request body just before a read deadline is set.
+type endingBody struct {
+	http.ResponseWriter
+	body io.Reader
+}
+
+func (e *endingBody) SetReadDeadline(t time.Time) error {
+	io.Copy(io.Discard, e.body)
+	return http.NewResponseController(e.ResponseWriter).SetReadDeadline(t)
+}
+
+func TestRegistryProxyAbortAsTheBodyEnds(t *testing.T) {
+	for cause, status := range map[error]int{errRegistryRescoped: 403, errRegistryStalled: 504} {
+		p := newRegistryProxy(NewRedactor(nil))
+		if err := p.setScope(testRegistryScope()); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.NewResponseController(w).EnableFullDuplex()
+			r = trackBody(r)
+			f, _ := p.admit(&endingBody{w, r.Body}, r, registryRoute{name: "team/app"}, registryPush, "")
+			defer f.finish()
+			if r.Method == "POST" {
+				f.abort(cause)
+				if bodyUnread(r) {
+					t.Error("the body did not end during the abort")
+				}
+			}
+			f.fail(w, "registry", io.ErrUnexpectedEOF)
+		}))
+		post, get, err := postThenGet(t, strings.TrimPrefix(srv.URL, "http://"), "/", 5, 5, false)
+		if post.StatusCode != status || !post.Close {
+			t.Errorf("%v: %d, close %v, next %v %v", cause, post.StatusCode, post.Close, get, err)
+		}
+		srv.Close()
+	}
+}
+
 // inflight waits for the handlers of answered requests to return.
 func (f *registryFakes) inflight() int {
 	n := 0

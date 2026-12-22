@@ -327,6 +327,11 @@ func (f *registryFlight) badGateway(w http.ResponseWriter, msg string) {
 
 // fail answers a request that got no response from what.
 func (f *registryFlight) fail(w http.ResponseWriter, what string, err error) {
+	if f.ctx.Err() != nil {
+		// The body may have ended while abort set its read deadline, which
+		// then ends the whole connection's context.
+		w.Header().Set("Connection", "close")
+	}
 	switch cause := context.Cause(f.ctx); {
 	case errors.Is(cause, errRegistryRescoped):
 		registryError(w, f.in, http.StatusForbidden, ociDenied, cause.Error())
