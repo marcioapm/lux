@@ -50,6 +50,17 @@ func TestRegistryRoots(t *testing.T) {
 	}
 }
 
+func TestRegistryProxyNeedsItsRoots(t *testing.T) {
+	defer func(pem []byte) {
+		registryRootsPEM = pem
+		if recover() == nil {
+			t.Error("a proxy without its own roots")
+		}
+	}(registryRootsPEM)
+	registryRootsPEM = nil
+	newRegistryProxy(NewRedactor(nil))
+}
+
 // The test runs in a child process: the system roots are loaded once.
 func TestRegistryProxyIgnoresImageRoots(t *testing.T) {
 	const child = "LUX_TEST_REGISTRY_ROOTS_CHILD"

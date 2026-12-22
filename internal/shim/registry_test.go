@@ -31,6 +31,9 @@ const testPresigned = "X-Amz-Signature=presigned%2Fsecret"
 // registryFakes is a registry proxy with a fake registry and a fake
 // storage behind it, both TLS. Every host but the registry's reaches the
 // storage, so a redirect the proxy should refuse would be served.
+//
+// A handler that waits for its request to be cancelled must then panic: if
+// it returned, the body would end cleanly and the proxy could still see that.
 type registryFakes struct {
 	t     *testing.T
 	proxy *registryProxy
@@ -800,6 +803,13 @@ func TestRegistryProxyStaleUnauthorized(t *testing.T) {
 		if !slices.Equal(told, []int{revision}) {
 			t.Errorf("revision %d: told %v, want once", revision, told)
 		}
+		s.revision = 0
+		if err := p.setScope(s); err == nil {
+			t.Error("an older revision accepted")
+		}
+		if p.unauthorized(p.current()); len(told) != 1 {
+			t.Errorf("revision %d: told %v, again after a refused scope", revision, told)
+		}
 	}
 }
 
@@ -949,7 +959,7 @@ func TestRegistryProxyRescope(t *testing.T) {
 			arrived <- r.URL.Path
 			<-r.Context().Done()
 			gone <- r.URL.Path
-			return
+			panic(http.ErrAbortHandler)
 		}
 		io.ReadFull(r.Body, make([]byte, 5))
 		arrived <- r.URL.Path
@@ -1265,6 +1275,7 @@ func TestRegistryProxyStall(t *testing.T) {
 			io.WriteString(w, "begin")
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
+			panic(http.ErrAbortHandler)
 		})
 		res, err := http.Get(f.url + "/v2/team/app/blobs/" + testDigest)
 		if err != nil {
@@ -1297,6 +1308,7 @@ func TestRegistryProxyStall(t *testing.T) {
 		f.handleS3(func(w http.ResponseWriter, r *http.Request) {
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
+			panic(http.ErrAbortHandler)
 		})
 		done := make(chan error, 1)
 		go func() {
@@ -1318,6 +1330,7 @@ func TestRegistryProxyStall(t *testing.T) {
 				io.WriteString(w, "begin")
 				w.(http.Flusher).Flush()
 				<-r.Context().Done()
+				panic(http.ErrAbortHandler)
 			},
 			500: func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500); io.Copy(w, neverEnding{}) },
 		} {
@@ -1392,25 +1405,74 @@ func TestRegistryProxyEarlyAnswer(t *testing.T) {
 	}
 }
 
-// The client neither sends the rest nor closes. Whether the transport is
-// reading the body as the handler returns is a race, hence the repetition.
+// lateConn sends on reading as each read begins, and returns late from those
+// that fail.
+type lateConn struct {
+	net.Conn
+	reading chan<- struct{}
+}
+
+func (c lateConn) Read(p []byte) (int, error) {
+	c.reading <- struct{}{}
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		time.Sleep(100 * time.Millisecond)
+	}
+	return n, err
+}
+
+// lateBody returns late from the reads that fail.
+type lateBody struct{ io.ReadCloser }
+
+func (b lateBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		time.Sleep(200 * time.Millisecond)
+	}
+	return n, err
+}
+
+type lateListener struct {
+	net.Listener
+	reading chan<- struct{}
+}
+
+func (l lateListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	return lateConn{c, l.reading}, err
+}
+
+// The client neither sends the rest nor closes. The registry answers while
+// the transport's read of the rest is pending. That read ends only after the
+// handler, when net/http waits for it and then clears the read deadline; and
+// the transport learns of it later still, or it might close the body first.
 func TestRegistryProxyEarlyAnswerCloses(t *testing.T) {
 	f := newRegistryFakes(t)
-	f.handleECR(answerEarly(413))
-	for i := range 40 {
-		c, err := net.Dial("tcp", strings.TrimPrefix(f.url, "http://"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
-		fmt.Fprintf(c, "POST /v2/team/app/blobs/uploads/ HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nhello")
-		c.SetReadDeadline(time.Now().Add(5 * time.Second))
-		if b, err := io.ReadAll(c); err != nil || !strings.HasPrefix(string(b), "HTTP/1.1 413 ") {
-			t.Fatalf("connection %d not closed after %q: %v", i, b, err)
-		}
-		if n := f.inflight(); n != 0 {
-			t.Fatalf("connection %d: %d in flight", i, n)
-		}
+	reading := make(chan struct{}, 100)
+	f.handleECR(func(w http.ResponseWriter, r *http.Request) {
+		<-reading
+		<-reading
+		answerEarly(413)(w, r)
+	})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = lateBody{r.Body}
+		f.proxy.ServeHTTP(w, r)
+	}))
+	srv.Listener = lateListener{srv.Listener, reading}
+	srv.Start()
+	defer srv.Close()
+	c, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	fmt.Fprintf(c, "POST /v2/team/app/blobs/uploads/ HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nhello")
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if b, err := io.ReadAll(c); err != nil || !strings.HasPrefix(string(b), "HTTP/1.1 413 ") {
+		t.Fatalf("connection not closed after %q: %v", b, err)
+	}
+	if n := f.inflight(); n != 0 {
+		t.Fatalf("%d in flight", n)
 	}
 }
 
