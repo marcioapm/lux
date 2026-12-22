@@ -25,7 +25,7 @@ func TestRegistryProxyPort(t *testing.T) {
 		}{
 			{"network.ports", "network.ports[0]: 40999", []Port{{Port: 40999, Name: "p"}}, nil},
 			{"server", "workload.servers[0].port: 40999", nil, []Server{{Name: "web", Port: 40999}}},
-			{"next port", "", []Port{{Port: 40998, Name: "p"}}, []Server{{Name: "web", Port: 40998}}},
+			{"next port", "", []Port{{Port: 40998, Name: "p"}, {Port: 41000, Name: "q"}}, []Server{{Name: "web", Port: 40998}, {Name: "api", Port: 41000}}},
 		} {
 			t.Run(access.name+"/"+use.name, func(t *testing.T) {
 				sp := RunSpec{Image: Image{Ref: "alpine"}, Workload: Workload{Command: []string{"true"}, Servers: use.servers},

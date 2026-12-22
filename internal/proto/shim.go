@@ -217,7 +217,9 @@ const (
 
 // RegistryScope is a Run's registry credential and what it covers, for the
 // proxy on spec.RegistryProxyPort. Read and Push are the canonical lists
-// luxd recorded. Printing or logging it hides Token; its JSON does not.
+// luxd recorded. Printing (%v, %+v, %#v, %s) or slogging a RegistryScope or
+// a ShimMsg hides Token; their JSON has it. Never log another struct, a
+// slice or a raw frame that holds one.
 type RegistryScope struct {
 	Revision   int       `json:"revision"`
 	Host       string    `json:"host"`
