@@ -633,11 +633,42 @@ func TestRegistryProxyUpstreamUnauthorized(t *testing.T) {
 		t.Errorf("%d requests upstream, want 4 without a retry", len(ecr))
 	}
 	s := testRegistryScope()
+	s.token = "renewed-token"
+	f.setScope(s)
+	try()
 	s.revision = 2
 	f.setScope(s)
 	try()
-	if !slices.Equal(told, []int{1, 2}) {
-		t.Errorf("told of %v, want each revision once", told)
+	if !slices.Equal(told, []int{1, 1, 2}) {
+		t.Errorf("told of %v, want each scope set once", told)
+	}
+}
+
+// A late 401 to a replaced token is no news, and does not hide the next.
+func TestRegistryProxyStaleUnauthorized(t *testing.T) {
+	for _, revision := range []int{1, 2} {
+		p := newRegistryProxy(NewRedactor(nil))
+		var told []int
+		p.onUnauthorized = func(rev int) { told = append(told, rev) }
+		s := testRegistryScope()
+		if err := p.setScope(s); err != nil {
+			t.Fatal(err)
+		}
+		old := p.current()
+		s.revision, s.token = revision, "renewed-token"
+		if err := p.setScope(s); err != nil {
+			t.Fatal(err)
+		}
+		p.unauthorized(old)
+		if len(told) != 0 {
+			t.Errorf("revision %d: told of a replaced scope's token", revision)
+		}
+		p.unauthorized(p.current())
+		p.unauthorized(p.current())
+		p.unauthorized(old)
+		if !slices.Equal(told, []int{revision}) {
+			t.Errorf("revision %d: told %v, want once", revision, told)
+		}
 	}
 }
 

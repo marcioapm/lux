@@ -47,15 +47,15 @@ type registryProxy struct {
 	// stall aborts a request whose body makes no progress for this long.
 	stall time.Duration
 	// onUnauthorized, if set before serving, is told that the registry
-	// refused a revision's token: at most once per revision, and from a
-	// request's goroutine, so it must not block.
+	// refused the scope's token: at most once per setScope, since a renewed
+	// token keeps its revision, and from a request's goroutine, so it must
+	// not block.
 	onUnauthorized func(revision int)
 
 	mu       sync.Mutex
 	scope    *registryScope // nil before the first
 	inflight map[*registryFlight]struct{}
-	// refused is the last revision onUnauthorized was told about.
-	refused *int
+	refused  bool // onUnauthorized was told about scope
 }
 
 func newRegistryProxy(red *Redactor) *registryProxy {
@@ -87,7 +87,7 @@ func (p *registryProxy) setScope(scope registryScope) error {
 	if p.scope != nil && s.revision < p.scope.revision {
 		return fmt.Errorf("registry scope revision %d is older than %d", s.revision, p.scope.revision)
 	}
-	p.scope = s
+	p.scope, p.refused = s, false
 	for f := range p.inflight {
 		if !f.allowedBy(s) {
 			f.abort(errRegistryRescoped)
@@ -233,9 +233,9 @@ func (p *registryProxy) admit(w http.ResponseWriter, r *http.Request, route regi
 // unauthorized: the registry answered 401 to s's token.
 func (p *registryProxy) unauthorized(s *registryScope) {
 	p.mu.Lock()
-	tell := p.scope.revision == s.revision && (p.refused == nil || *p.refused != s.revision)
+	tell := p.scope == s && !p.refused
 	if tell {
-		p.refused = &s.revision
+		p.refused = true
 	}
 	p.mu.Unlock()
 	if tell && p.onUnauthorized != nil {
