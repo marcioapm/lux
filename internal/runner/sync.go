@@ -68,8 +68,7 @@ func shimKnowsOCIDefaults(path string) bool {
 	return slices.Contains(shimCapabilities(path), proto.ShimCapOCIDefaults)
 }
 
-// shimKnowsRegistry: the lux-shim at path lists proto.ShimCapRegistry, so it
-// serves the registry proxy and takes its scope.
+// shimKnowsRegistry: the lux-shim at path serves the registry proxy.
 func shimKnowsRegistry(path string) bool {
 	return slices.Contains(shimCapabilities(path), proto.ShimCapRegistry)
 }

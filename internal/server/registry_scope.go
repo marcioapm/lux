@@ -18,7 +18,6 @@ import (
 // over it is dropped, and the runner asks again.
 const maxRegistryAsks = 64
 
-// registryGrant is a live placement's recorded grant.
 type registryGrant struct {
 	key              registryAccessKey
 	access           spec.RegistryAccess
@@ -44,9 +43,8 @@ func (s *Server) answerRegistryAsk(ctx context.Context, hostID string, f proto.F
 	}
 }
 
-// registryScope is the scope of runID's placement at epoch, if that is the
-// Run's current one, live, on hostID, and has a grant still within its
-// integration's ceiling.
+// registryScope is the scope of the placement registryGrant finds, if its
+// integration's ceiling still covers the grant.
 func (s *Server) registryScope(ctx context.Context, hostID, runID string, epoch int, refused bool) (proto.RegistryScope, error) {
 	none := proto.RegistryScope{}
 	g, err := s.registryGrant(ctx, hostID, runID, epoch)
@@ -82,8 +80,6 @@ func (s *Server) registryScope(ctx context.Context, hostID, runID string, epoch 
 	return scope, nil
 }
 
-var errNoRegistryGrant = errors.New("not this host's current placement of a Run with registry access")
-
 // registryGrant is what keeps one host from another's token: the grant
 // only of runID's current placement, at epoch, live and on hostID.
 func (s *Server) registryGrant(ctx context.Context, hostID, runID string, epoch int) (registryGrant, error) {
@@ -95,14 +91,13 @@ func (s *Server) registryGrant(ctx context.Context, hostID, runID string, epoch 
 			  AND r.registry_access IS NOT NULL`, runID, epoch, hostID).Scan(&g.access, &g.key.revision, &g.serviceAccountID)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		err = errNoRegistryGrant
+		err = errors.New("not this host's current placement of a Run with registry access")
 	}
 	return g, err
 }
 
-// grantPolicy is g's integration as configured now and its session policy
-// (nil for empty lists); an error when the integration is gone or its
-// ceiling no longer covers g.
+// grantPolicy is g's integration as configured now, if its ceiling still
+// covers g, and the session policy (nil for empty lists).
 func (c RegistryConfig) grantPolicy(g registryGrant) (RegistryIntegration, []byte, error) {
 	for _, in := range c.Integrations {
 		if in.ServiceAccountID != g.serviceAccountID {

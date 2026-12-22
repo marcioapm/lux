@@ -171,16 +171,13 @@ const (
 	ecrRunSession = 15 * time.Minute
 )
 
-// ECRAccessSource mints a Run's token: STS AssumeRole of its integration's
-// container role under the grant's session policy, with luxd's own
-// credentials and no session tags (the role's trust allows only
-// sts:AssumeRole), then ECR GetAuthorizationToken.
+// ECRAccessSource sends no session tags: the container role's trust policy
+// allows only sts:AssumeRole.
 type ECRAccessSource struct {
 	api ecrAPI
 }
 
-// NewECRAccessSource is an ECRAccessSource on the AWS SDK and luxd's
-// default credential chain, loaded on first use.
+// NewECRAccessSource uses luxd's default credential chain, loaded on first use.
 func NewECRAccessSource(region string) *ECRAccessSource {
 	return &ECRAccessSource{api: &awsECR{region: region}}
 }

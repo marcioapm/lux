@@ -21,11 +21,9 @@ const (
 	// stay below luxd's registryAccessReuse, so luxd mints for it.
 	registryRenewLead   = 30 * time.Minute
 	registryRenewSpread = 10 * time.Minute
-	// The pauses between unanswered asks double from Min up to Max.
-	registryAskMin = 2 * time.Second
-	registryAskMax = 5 * time.Minute
-	// registryRenewMin: no renewal sooner than this after a scope, however
-	// short its token's life.
+	registryAskMin      = 2 * time.Second // the first pause; each next doubles
+	registryAskMax      = 5 * time.Minute
+	// registryRenewMin: no renewal sooner, however short the token's life.
 	registryRenewMin = time.Minute
 )
 
@@ -33,8 +31,7 @@ const (
 type scopeKeeper struct {
 	send func(reason string)              // asks luxd
 	give func(*proto.RegistryScope) error // hands a scope to the shim
-	// wake tells run that want or scope changed.
-	wake chan struct{}
+	wake chan struct{}                    // want or scope changed
 
 	mu      sync.Mutex
 	want    string // the reason of the ask under way, "" for none
@@ -54,9 +51,8 @@ func (k *scopeKeeper) nudge() {
 	}
 }
 
-// run asks until ctx ends: at once when woken with an ask under way, then
-// again after growing pauses until it is answered; and for a renewal when
-// it is due.
+// run sends the ask under way, again after growing pauses until it is
+// answered, and one for each renewal due, until ctx ends.
 func (k *scopeKeeper) run(ctx context.Context) {
 	pause := registryAskMin
 	for {
@@ -102,9 +98,9 @@ func (k *scopeKeeper) repeat() {
 	}
 }
 
-// refused: the registry refused the token of the scope with this revision,
-// at (unix ms). A record from before the scope held was given is about an
-// earlier token: a restarted runner reads them all again.
+// refused: the registry refused revision's token at (unix ms). A record
+// from before the scope held was given is about an earlier token: a
+// restarted runner reads them all again.
 func (k *scopeKeeper) refused(revision int, at int64) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -115,9 +111,8 @@ func (k *scopeKeeper) refused(revision int, at int64) {
 	k.nudge()
 }
 
-// take hands s to the shim unless it is older than the one held: a lower
-// revision, or the same one with a token no newer (which also leaves an ask
-// about a refused token under way until luxd has another).
+// take hands s to the shim unless the scope held is as new or newer: the
+// refused token again must not end the ask for its replacement.
 func (k *scopeKeeper) take(s *proto.RegistryScope) (taken bool, err error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -140,8 +135,6 @@ func (k *scopeKeeper) take(s *proto.RegistryScope) (taken bool, err error) {
 	return true, nil
 }
 
-// ---- the placement's --------------------------------------------------------
-
 // registryProxy is the registry this placement's shim proxies to; nil when
 // it serves no proxy.
 func (p *placement) registryProxy() *proto.AssignRegistry {
@@ -160,7 +153,7 @@ func (p *placement) registryScope() *scopeKeeper {
 }
 
 // askRegistryScope makes supervise ask for the proxy's scope, if there is a
-// proxy. The shim is connected.
+// proxy. Call once the shim is connected.
 func (p *placement) askRegistryScope(reason string) {
 	if p.registryProxy() == nil {
 		return
@@ -179,8 +172,6 @@ func (p *placement) askRegistryScope(reason string) {
 	p.mu.Unlock()
 }
 
-// keepRegistryScope keeps the proxy's scope current until ctx ends, then
-// forgets it.
 func (p *placement) keepRegistryScope(ctx context.Context) {
 	k := p.registryScope()
 	if k == nil {
@@ -192,7 +183,6 @@ func (p *placement) keepRegistryScope(ctx context.Context) {
 	p.mu.Unlock()
 }
 
-// onRegistryRecord handles the shim's lux.registry record.
 func (p *placement) onRegistryRecord(at int64, data json.RawMessage) {
 	var d struct {
 		Phase    string `json:"phase"`
@@ -206,8 +196,6 @@ func (p *placement) onRegistryRecord(at int64, data json.RawMessage) {
 	}
 }
 
-// repeatRegistryAsks: luxd just welcomed this runner, so every ask still
-// unanswered goes out again now.
 func (r *Runner) repeatRegistryAsks() {
 	for _, p := range r.livePlacements() {
 		if k := p.registryScope(); k != nil {
@@ -216,8 +204,7 @@ func (r *Runner) repeatRegistryAsks() {
 	}
 }
 
-// handleRegistryScope hands luxd's answer to its placement; one for a
-// placement or an epoch this runner does not have is dropped. The frame is
+// handleRegistryScope hands luxd's answer to its placement. The frame is
 // never logged: it has the token.
 func (r *Runner) handleRegistryScope(f proto.Frame) {
 	log := r.log.With("run", f.RunID, "epoch", f.Epoch)

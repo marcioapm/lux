@@ -146,8 +146,7 @@ type Server struct {
 	// registry mints registry pull tokens; nil when [registry]
 	// is not configured.
 	registry *registryMinter
-	// access mints the tokens of Runs' registry grants; nil when no
-	// integration is configured.
+	// access mints Runs' registry.access tokens; nil without integrations.
 	access *registryAccessMinter
 	// registryPlanFails, if set, fails planRegistryCredentials' reads with
 	// its error (tests).

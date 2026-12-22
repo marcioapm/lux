@@ -1413,7 +1413,7 @@ func TestCapacityPlanRegistryGrant(t *testing.T) {
 	for _, state := range []string{"terminated", "ready"} {
 		t.Run(state, func(t *testing.T) {
 			s, pl, _ := planningFixture(t, 1)
-			execSQL(t, s, context.Background(), `UPDATE runs SET registry_access = '{"read":["a"],"push":[]}', registry_tenant_id = 't1', registry_service_account_id = 'sa'`)
+			grantRegistry(t, s, "r0")
 			observePlanningHost(t, s, "old", state, proto.Capacity{CPUs: 6, Memory: 60, Disk: 60, Runs: 6}, map[string]string{})
 			if plan := planOnce(t, s, pl); plan.NewHosts != 1 || plan.Unmet != 0 {
 				t.Fatalf("plan %+v, want one new host", plan)

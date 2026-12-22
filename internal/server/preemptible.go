@@ -148,14 +148,12 @@ func checkChosenHost(ctx context.Context, tx pgx.Tx, runID string, sp *spec.RunS
 		FROM hosts h, runs r WHERE h.id = $1 AND r.id = $2`, *hostID, runID).Scan(&market, &caps, &registry); err != nil {
 		return err
 	}
-	if registry && !slices.Contains(caps, proto.CapRegistryProxy) {
+	switch {
+	case registry && !slices.Contains(caps, proto.CapRegistryProxy):
 		return errf(http.StatusUnprocessableEntity, "invalid_spec",
 			"the chosen host's lux-runner lacks the registry proxy: a Run with registry.access cannot run there")
-	}
-	if !sp.NonPreemptible() {
+	case !sp.NonPreemptible():
 		return nil
-	}
-	switch {
 	case market == MarketSpot:
 		return errf(http.StatusUnprocessableEntity, "invalid_spec",
 			"the chosen host is a spot instance: a Run with placement.preemptible false runs only on a host that is not spot")

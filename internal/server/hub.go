@@ -539,21 +539,18 @@ const unsupportedSync = `host_messages.type IN ('sync', 'assign')
 		ELSE '$.sync[*] ? (@.mode != "" && @.mode != "move")' END::jsonpath)
 	AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = host_messages.host_id AND 'sync-modes' = ANY(h.capabilities))`
 
-// unsupportedRegistry, for SQL on host_messages: an assignment of a Run
-// with a registry grant, queued for a host whose latest registration lacks
-// proto.CapRegistryProxy: that runner would run it without the proxy.
+// unsupportedRegistry, as unsupportedSync: an assignment with a registry
+// grant for a runner that would run it without the proxy.
 const unsupportedRegistry = `host_messages.type = 'assign' AND host_messages.payload ? 'registry'
 	AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = host_messages.host_id AND 'registry-proxy' = ANY(h.capabilities))`
 
 // undeliverable: a message its host's runner, as registered now, must not get.
 const undeliverable = `(` + unsupportedSync + ` OR ` + unsupportedRegistry + `)`
 
-// registryProxyGone is why an assignment with a registry grant is refused
-// at delivery.
-const registryProxyGone = "the host's lux-runner no longer has the registry proxy"
-
-// syncModesGone is the outcome of a sync refused at delivery.
-const syncModesGone = "the host's lux-runner no longer supports sync modes"
+const (
+	syncModesGone     = "the host's lux-runner no longer supports sync modes"
+	registryProxyGone = "the host's lux-runner no longer has the registry proxy"
+)
 
 // credentialedMsg is an unacked push or sync naming credentials, and
 // whether its host's latest registration has proto.CapGitCredentials.

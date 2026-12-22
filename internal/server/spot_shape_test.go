@@ -108,7 +108,7 @@ func TestSpotDemandHonoursShape(t *testing.T) {
 		t.Fatalf("dry run %+v, want %+v once the shaped Run could use h", out.Body, want)
 	}
 	// Nor can it with a registry grant: h's runner lacks the proxy.
-	execSQL(t, s, ctx, `UPDATE runs SET registry_access = '{"read":["a"],"push":[]}', registry_tenant_id = 't1', registry_service_account_id = 'sa' WHERE id = 'normal'`)
+	grantRegistry(t, s, "normal")
 	out, err = s.submitRun(tenantCtx("t1"), &submitRunInput{ValidateOnly: true, Body: sp})
 	if err != nil || !out.Body.WouldStartNow {
 		t.Fatalf("dry run %+v (%v), want wouldStartNow beside a Run with a grant", out, err)

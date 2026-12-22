@@ -93,7 +93,7 @@ type pendingRun struct {
 	Shape *PoolShape
 	// Pack: its pool places by pack, not spread (packs).
 	Pack bool
-	// Registry: it has a registry grant (registry.access).
+	// Registry: it has a registry grant.
 	Registry bool
 	// An operator's say: the host it must go to, or one it must not.
 	PlaceOn   string

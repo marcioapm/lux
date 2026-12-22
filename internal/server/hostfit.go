@@ -47,9 +47,7 @@ const (
 	// kindNonPreemptible: a non-preemptible Run, a spot host or a runner
 	// without CapNonPreemptible (its disk guard could stop the Run).
 	kindNonPreemptible
-	// kindRegistryProxy: a Run with a registry grant, a runner without
-	// CapRegistryProxy.
-	kindRegistryProxy
+	kindRegistryProxy // the Run has a registry grant, the runner no proxy
 )
 
 func shapeText(cpus float64, memory, disk int64) string {

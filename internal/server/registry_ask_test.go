@@ -11,28 +11,27 @@ import (
 	"time"
 
 	"github.com/marcioapm/lux/internal/proto"
-	"github.com/marcioapm/lux/internal/spec"
 )
 
-func testIntegration() RegistryIntegration {
-	return RegistryIntegration{Name: "lux-gha", ServiceAccountID: "sa_gha", RepoPrefix: "lux-gha/acme", ContainerRoleARN: testContainerRole,
-		Ceiling: spec.RegistryAccess{Read: []string{"base/*", "widgets/*"}, Push: []string{"widgets/cache/*"}}}
+func grantRegistry(t *testing.T, s *Server, runID string) {
+	t.Helper()
+	execSQL(t, s, context.Background(), `UPDATE runs SET registry_access = '{"read":["a"],"push":[]}', registry_tenant_id = tenant_id,
+		registry_service_account_id = 'sa' WHERE id = $1`, runID)
 }
 
 // luxd answers an ask only for the Run's current placement, live, on the
 // asking host, with a grant its integration still covers; every other ask
 // gets no frame, no mint and one log line without the token.
 func TestRegistryAskAnswered(t *testing.T) {
-	s := testServer(t)
+	s, _ := registryAccessFixture(t, true)
 	ctx := context.Background()
 	logs := &syncBuffer{}
 	s.log = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	src := &fakeAccessSource{ttl: 12 * time.Hour}
 	s.access = newRegistryAccessMinter(src, time.Now)
 	t.Cleanup(s.access.close)
-	s.cfg.Registry = RegistryConfig{Region: "eu-west-1", IntegrationHost: testRegistryHost, Integrations: []RegistryIntegration{testIntegration()}}
+	s.cfg.Registry.IntegrationHost = testRegistryHost
 
-	execSQL(t, s, ctx, `INSERT INTO tenants (id, name) VALUES ('t1', 't1')`)
 	execSQL(t, s, ctx, `INSERT INTO hosts (id, name, state) VALUES ('h1', 'h1', 'ready'), ('h2', 'h2', 'ready')`)
 	execSQL(t, s, ctx, `INSERT INTO runs (id, tenant_id, spec, state, current_epoch, registry_access, registry_tenant_id, registry_service_account_id)
 		SELECT id, 't1', '{}', 'running', 2, a::jsonb, CASE WHEN a IS NOT NULL THEN 't1' END, CASE WHEN a IS NOT NULL THEN sa END FROM (VALUES

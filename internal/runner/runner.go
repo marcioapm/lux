@@ -157,8 +157,7 @@ type Runner struct {
 	// noOCIDefaults warns of that once.
 	shimOCIDefaults bool
 	noOCIDefaults   sync.Once
-	// shimRegistry: its --shim serves the registry proxy (shimKnowsRegistry).
-	shimRegistry bool
+	shimRegistry    bool // its --shim serves the registry proxy
 	// mem scales a Run's resources.memory to its container's limit.
 	mem memoryScale
 	// disk scales a Run's resources.disk to the limit it is held to.

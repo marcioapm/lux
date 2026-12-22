@@ -331,18 +331,17 @@ func (f *Firewall) resolveRun(ctx context.Context, iface string, r *run) {
 	f.mu.Lock()
 	hosts := r.names()
 	f.mu.Unlock()
-	for _, h := range hosts {
+	for h := range hosts {
 		f.addKnown(iface, h)
 		f.resolve(ctx, h)
 	}
 }
 
-// names are the hostnames r allows, on any port or on 443. Call with f.mu
-// held.
-func (r *run) names() []string {
+// names are r's hosts and https, a copy. Call with f.mu held.
+func (r *run) names() map[string]bool {
 	all := maps.Clone(r.hosts)
 	maps.Copy(all, r.https)
-	return slices.Collect(maps.Keys(all))
+	return all
 }
 
 // setsFor are r's nft sets that take host's addresses. Call with f.mu held.
@@ -438,9 +437,7 @@ func (f *Firewall) refresh(ctx context.Context) {
 	f.mu.Lock()
 	names := map[string]bool{}
 	for _, r := range f.runs {
-		for _, h := range r.names() {
-			names[h] = true
-		}
+		maps.Copy(names, r.names())
 	}
 	f.mu.Unlock()
 	var wg sync.WaitGroup
@@ -775,7 +772,7 @@ func (f *Firewall) remove(iface string, counters bool) map[string]proto.NetBytes
 	}
 	delete(f.runs, iface)
 	if r != nil {
-		for _, h := range r.names() {
+		for h := range r.names() {
 			if !f.listed(h) {
 				delete(f.resolved, h)
 			}

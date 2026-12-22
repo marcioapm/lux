@@ -134,8 +134,8 @@ type placement struct {
 	// published: the artifact ids of lux.artifact records seen, toward
 	// maxPublished. Only the one goroutine handling them uses it.
 	published map[string]bool
-	// registry keeps the registry proxy's scope, in memory only; nil
-	// without the proxy, or while the shim cannot take one.
+	// registry keeps the registry proxy's scope; nil without the proxy, or
+	// while the shim cannot take one.
 	registry *scopeKeeper
 }
 

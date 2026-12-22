@@ -84,16 +84,14 @@ const (
 	// publish), its blob on the host. Acked; Ack.Refused means luxd will
 	// never ask for the blob.
 	MsgArtifactPublished = "artifact.published"
-	// MsgRegistryAsk (a RegistryAsk) asks for the frame's placement's
-	// registry scope. Live, over the WebSocket only: luxd answers with
-	// MsgRegistryScope, or not at all, and the runner asks again.
+	// MsgRegistryAsk (a RegistryAsk) asks for a placement's registry scope.
+	// Live only: luxd answers with MsgRegistryScope, or not at all, and the
+	// runner asks again.
 	MsgRegistryAsk = "registry.ask"
 )
 
-// RegistryAsk is why a runner asks for a placement's registry scope: one
-// of the AskXxx reasons.
 type RegistryAsk struct {
-	Reason string `json:"reason"`
+	Reason string `json:"reason"` // AskXxx
 }
 
 const (
@@ -462,9 +460,8 @@ type Assign struct {
 	// in-region registry, attached at send time like Secrets (never
 	// stored), only to a runner with CapRegistryMinted.
 	RegistryCredentials []RegistryCredential `json:"registryCredentials,omitempty"`
-	// Registry: the Run has registry.access. Its scope, which has a token,
-	// comes only as a MsgRegistryScope. Only to a runner with
-	// CapRegistryProxy.
+	// Registry: the Run has registry.access. Its scope has a token, so it
+	// comes only as a MsgRegistryScope. Only with CapRegistryProxy.
 	Registry *AssignRegistry `json:"registry,omitempty"`
 }
 

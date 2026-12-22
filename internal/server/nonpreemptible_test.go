@@ -366,7 +366,7 @@ func TestMigrateNonPreemptibleToIncapableHost(t *testing.T) {
 			execSQL(t, s, ctx, `UPDATE runs SET spec = jsonb_set(spec, '{placement,preemptible}', 'false') WHERE id = 'r1'`)
 			execSQL(t, s, ctx, `UPDATE hosts SET market = nullif($1, ''), capabilities = $2 WHERE id = 'h2'`, c.market, c.caps)
 			if c.grant {
-				execSQL(t, s, ctx, `UPDATE runs SET registry_access = '{"read":["a"],"push":[]}', registry_tenant_id = tenant_id, registry_service_account_id = 'sa' WHERE id = 'r1'`)
+				grantRegistry(t, s, "r1")
 			}
 			_, err := s.migrateRun(operatorCtx(), &migrateRunInput{RunPath: RunPath{ID: "r1"}, Body: &migrateRequest{To: "h2"}})
 			state, placeOn := runPlaceOn(t, s, "r1")
@@ -407,7 +407,7 @@ func TestResumeNonPreemptibleToIncapableHost(t *testing.T) {
 			setSpec(t, s, id, "{placement,preemptible}", `false`)
 			execSQL(t, s, context.Background(), `UPDATE hosts SET market = nullif($1, ''), capabilities = $2 WHERE id = 'hc'`, c.market, c.caps)
 			if c.grant {
-				execSQL(t, s, context.Background(), `UPDATE runs SET registry_access = '{"read":["a"],"push":[]}', registry_tenant_id = tenant_id, registry_service_account_id = 'sa' WHERE id = $1`, id)
+				grantRegistry(t, s, id)
 			}
 			_, err := s.resumeRun(operatorCtx(), &resumeRunInput{RunPath: RunPath{ID: id}, Body: &resumeRequest{
 				To: "hc", Secrets: []spec.Secret{{Name: "TOKEN", Value: "v"}}}})

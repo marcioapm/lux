@@ -12,10 +12,9 @@ import (
 	"github.com/marcioapm/lux/internal/store"
 )
 
-// A RegistryAccessSource mints the token of one Run's registry grant: good
-// for exactly what policy (CompileRegistryPolicy) allows, valid until the
-// Expires it returns. Mint's rules on blocking and errors
-// (RegistryTokenSource) hold here too.
+// A RegistryAccessSource mints the token of one Run's registry grant, good
+// for exactly what policy allows. RegistryTokenSource's rules on blocking
+// and errors hold here too.
 type RegistryAccessSource interface {
 	MintAccess(ctx context.Context, runID, roleARN string, policy []byte) (RegistryToken, error)
 }
@@ -31,7 +30,6 @@ const (
 	registryAccessMints = 8
 )
 
-// registryAccessKey is what a token is minted for.
 type registryAccessKey struct {
 	runID           string
 	epoch, revision int
@@ -47,25 +45,23 @@ func (k registryAccessKey) before(o registryAccessKey) bool {
 // their own, one in flight per key, and end with the minter; callers wait
 // for theirs.
 type registryAccessMinter struct {
-	src    RegistryAccessSource
-	now    func() time.Time
-	life   context.Context
-	end    context.CancelFunc
-	wg     sync.WaitGroup
-	slots  chan struct{}
-	mu     sync.Mutex
-	closed bool
-	runs   map[string]*registryAccessEntry // by run id
+	src   RegistryAccessSource
+	now   func() time.Time
+	life  context.Context // over once closed
+	end   context.CancelFunc
+	wg    sync.WaitGroup
+	slots chan struct{}
+	mu    sync.Mutex
+	runs  map[string]*registryAccessEntry // by run id
 }
 
 type registryAccessEntry struct {
-	key    registryAccessKey
-	life   context.Context // ends when the entry is dropped
-	end    context.CancelFunc
-	tok    RegistryToken
-	flight *registryAccessFlight // nil: no mint under way
-	// forced: when a refused token was last discarded.
-	forced   time.Time
+	key      registryAccessKey
+	life     context.Context // ends when the entry is dropped
+	end      context.CancelFunc
+	tok      RegistryToken
+	flight   *registryAccessFlight // nil: no mint under way
+	forced   time.Time             // when a refused token was last discarded
 	failedAt time.Time
 	lastErr  error
 }
@@ -92,10 +88,9 @@ func (m *registryAccessMinter) close() {
 		return
 	}
 	m.mu.Lock()
-	m.closed = true
+	m.end()
 	clear(m.runs)
 	m.mu.Unlock()
-	m.end()
 	m.wg.Wait()
 }
 
@@ -110,7 +105,7 @@ var (
 // with the cached token if that one is still valid.
 func (m *registryAccessMinter) token(ctx context.Context, k registryAccessKey, refused bool, roleARN string, policy []byte) (RegistryToken, error) {
 	m.mu.Lock()
-	if m.closed {
+	if m.life.Err() != nil {
 		m.mu.Unlock()
 		return RegistryToken{}, errRegistryClosed
 	}
@@ -196,7 +191,7 @@ func (m *registryAccessMinter) mint(ctx context.Context, runID, roleARN string, 
 	case <-ctx.Done():
 		return RegistryToken{}, ctx.Err()
 	}
-	// From here: a wait for a slot does not count.
+	// Only now: the wait for a slot does not count.
 	ctx, cancel := context.WithTimeout(ctx, registryMintTimeout)
 	defer cancel()
 	tok, err := m.src.MintAccess(ctx, runID, roleARN, policy)
@@ -209,7 +204,6 @@ func (m *registryAccessMinter) mint(ctx context.Context, runID, roleARN string, 
 	return tok, nil
 }
 
-// held are the keys the minter has an entry for.
 func (m *registryAccessMinter) held() []registryAccessKey {
 	if m == nil {
 		return nil
@@ -223,8 +217,8 @@ func (m *registryAccessMinter) held() []registryAccessKey {
 	return keys
 }
 
-// drop forgets k's token and ends its mint; an entry that has since moved
-// on to another key stays.
+// drop forgets k's token and ends its mint. The Run may have a newer
+// entry by now, which stays.
 func (m *registryAccessMinter) drop(k registryAccessKey) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -234,9 +228,8 @@ func (m *registryAccessMinter) drop(k registryAccessKey) {
 	}
 }
 
-// dropRegistryTokens is a reaper: it drops the token of every placement
-// that has ended, whichever luxd ended it, or whose grant has a new
-// revision.
+// dropRegistryTokens is a reaper of the tokens whose placement has ended,
+// whichever luxd ended it, or whose grant has a new revision.
 func (s *Server) dropRegistryTokens(ctx context.Context) error {
 	held := s.access.held()
 	if len(held) == 0 {
