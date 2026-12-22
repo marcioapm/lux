@@ -27,7 +27,7 @@ func (s *Shim) registryRefused(revision int) {
 }
 
 // setRegistryScope puts the runner's scope in force. On an error, which
-// never has the token, the one before it stays.
+// quotes no string of the scope, the one before it stays.
 func (s *Shim) setRegistryScope(r *proto.RegistryScope) error {
 	switch {
 	case s.registry == nil:
@@ -35,14 +35,8 @@ func (s *Shim) setRegistryScope(r *proto.RegistryScope) error {
 	case r == nil:
 		return errors.New("registry message without a scope")
 	}
-	err := s.registry.setScope(registryScope{
+	return s.registry.setScope(registryScope{
 		revision: r.Revision, host: r.Host, repoPrefix: r.RepoPrefix, region: r.Region,
 		read: r.Read, push: r.Push, token: r.Token, expiresAt: r.ExpiresAt,
 	})
-	if err != nil {
-		// It quotes the field it refuses, which could be the token misplaced.
-		red := NewRedactor(map[string]string{"registry-token": r.Token, "registry-auth": "AWS:" + r.Token})
-		return errors.New(red.Redact(err.Error()))
-	}
-	return nil
 }

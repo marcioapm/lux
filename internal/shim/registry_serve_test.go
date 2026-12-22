@@ -81,13 +81,8 @@ func startShim(t *testing.T, registry bool, setup func(*Shim)) *runningShim {
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	s := newShim(cfg)
-	s.runDir, s.registrySocket, s.registryAddr = dir, filepath.Join(dir, ".registry.sock"), probe.Addr().String()
-	probe.Close()
+	s.runDir, s.registrySocket, s.registryAddr = dir, filepath.Join(dir, ".registry.sock"), reservedAddr(t)
 	if setup != nil {
 		setup(s)
 	}
@@ -180,6 +175,9 @@ func (rs *runningShim) start() {
 func (rs *runningShim) end() (proto.ExitInfo, string) {
 	rs.t.Helper()
 	await(rs.t, "the shim's exit", rs.code)
+	if rs.exists("shim.sock") {
+		rs.t.Error("the shim left its socket behind")
+	}
 	var output string
 	err := filepath.WalkDir(rs.dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || !d.Type().IsRegular() {
@@ -266,6 +264,39 @@ func TestShimRegistryScope(t *testing.T) {
 		t.Errorf("revoked: %d", status)
 	}
 	rs.finish()
+}
+
+// The token in the wrong field, whether or not it is also in its own, is
+// in no reply: the error names the field only.
+func TestShimRegistryErrorsQuoteNothing(t *testing.T) {
+	c, shim := net.Pipe()
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(20 * time.Second))
+	go newShim(proto.ShimConfig{RegistryProxy: true}).handleConn(shim)
+	rs := &runningShim{t: t, conn: c, r: bufio.NewReader(c)}
+	for field, set := range map[string]func(s *registryScope, v string){
+		"host":    func(s *registryScope, v string) { s.host = v },
+		"prefix":  func(s *registryScope, v string) { s.repoPrefix = v },
+		"region":  func(s *registryScope, v string) { s.region = v },
+		"read[1]": func(s *registryScope, v string) { s.read[1] = v },
+		"push[0]": func(s *registryScope, v string) { s.push[0] = v },
+	} {
+		for _, v := range []string{testRegistryToken, "AWS:" + testRegistryToken} {
+			for _, token := range []string{testRegistryToken, ""} {
+				s := testRegistryScope()
+				s.token = token
+				set(&s, v)
+				problem := field + " is not valid"
+				if token == "" && strings.HasSuffix(field, "]") {
+					problem = "token is empty" // checked before the lists
+				}
+				want := `{"type":"registry","error":"registry ` + problem + `"}`
+				if got := rs.send(scopeMsg(s)); got != want {
+					t.Errorf("%q as the %s, token %q: %s, want %s", v, field, token, got, want)
+				}
+			}
+		}
+	}
 }
 
 func TestShimRegistryNoScopeYet(t *testing.T) {
@@ -393,8 +424,14 @@ func TestShimRegistryRefusedToken(t *testing.T) {
 			t.Errorf("refused token: %d", status)
 		}
 	}
-	if ecr, _ := f.seen(); len(ecr) != 4 {
+	ecr, _ := f.seen()
+	if len(ecr) != 4 {
 		t.Errorf("%d requests reached the registry, want 4", len(ecr))
+	}
+	for _, r := range ecr {
+		if user, token, _ := r.BasicAuth(); user != "AWS" || token != testRegistryToken {
+			t.Errorf("the registry got Authorization %q", r.Header["Authorization"])
+		}
 	}
 	rs.out.mu.Unlock()
 	const event = `"event":{"data":{"phase":"refused","revision":7},"type":"lux.registry"}`
