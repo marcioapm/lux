@@ -879,7 +879,8 @@ func syncModesFixture(t *testing.T) (s *Server, ctx context.Context, key string,
 	t.Helper()
 	s, ctx, key, _ = wakeFixture(t)
 	execSQL(t, s, ctx, `UPDATE runs SET spec = '{"git": {"repositories": [{"name": "app", "url": "https://x/app.git", "path": "/w/app"}, {"name": "lib", "url": "https://x/lib.git", "path": "/w/lib"}]}}'`)
-	tok := &hostToken{}
+	tok := testHostToken(t, s, ctx)
+	ownHosts(t, s, ctx, tok.ID)
 	hello = &proto.Hello{Name: "h1", ProtocolVersion: proto.Version, Capabilities: []string{proto.CapSyncModes},
 		Live: []proto.LivePlacement{{RunID: r1, Epoch: 1}}}
 	register = func(caps []string) {
@@ -953,7 +954,8 @@ func syncMessages(t *testing.T, s *Server) (n int) {
 func TestSyncModesFollowRegistration(t *testing.T) {
 	s, ctx, key, _ := wakeFixture(t)
 	execSQL(t, s, ctx, `UPDATE runs SET spec = '{"git": {"repositories": [{"name": "app", "url": "https://x/app.git", "path": "/w/app"}]}}'`)
-	tok := &hostToken{}
+	tok := testHostToken(t, s, ctx)
+	ownHosts(t, s, ctx, tok.ID)
 	for i, c := range []struct {
 		caps []string
 		safe int

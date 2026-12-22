@@ -177,6 +177,7 @@ func TestSchedulerCandidateLockBoundary(t *testing.T) {
 	execSQL(t, s, ctx, `INSERT INTO hosts (id, name, pool_id, state, capacity, last_heartbeat) VALUES
 		('a', 'a', 'default', 'ready', '{"runs":1}', now()),
 		('b', 'b', 'default', 'lost', '{"runs":1}', now())`)
+	ownHosts(t, s, ctx, tok.ID)
 	execSQL(t, s, ctx, `INSERT INTO runs (id, tenant_id, spec, state, current_epoch) VALUES
 		('old', 't1', '{}', 'running', 1),
 		('new', 't1', '{"image":{"ref":"preferred"},"placement":{"pool":"default"}}', 'submitted', 0)`)

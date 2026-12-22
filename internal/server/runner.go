@@ -50,7 +50,8 @@ func (s *Server) serveBootstrap(w http.ResponseWriter, r *http.Request) error {
 
 // registerHost records a runner's hello: creates the host row on first
 // contact, refreshes it otherwise, and reconciles which placements it should
-// still be running.
+// still be running. A host's name belongs to the token that registered it,
+// always: another token's hello is refused and changes nothing.
 func (s *Server) registerHost(ctx context.Context, tok *hostToken, h proto.Hello) (proto.Welcome, error) {
 	if h.ProtocolVersion != proto.Version {
 		return proto.Welcome{}, fmt.Errorf("incompatible runner: protocol %d, luxd speaks %d", h.ProtocolVersion, proto.Version)
@@ -84,9 +85,12 @@ func (s *Server) registerHost(ctx context.Context, tok *hostToken, h proto.Hello
 		var created bool
 		// The events after every row lock: event streams come last.
 		var later laterEvents
-		err := tx.QueryRow(ctx, `SELECT id FROM hosts
+		// owned: the row is the asking token's. A row's token never changes,
+		// so this needs no lock.
+		var owned bool
+		err := tx.QueryRow(ctx, `SELECT id, token_id IS NOT DISTINCT FROM $3 FROM hosts
 			WHERE coalesce(tenant_id, '') = coalesce($1, '') AND name = $2 AND state <> 'terminated'`,
-			tok.TenantID, h.Name).Scan(&hostID)
+			tok.TenantID, h.Name, tok.ID).Scan(&hostID, &owned)
 		caches := map[string]any{"images": h.Images, "gitMirrors": h.GitMirrors}
 		versions := map[string]any{"runner": h.RunnerVersion, "shim": h.ShimVersion, "podman": h.PodmanVersion, "protocol": h.ProtocolVersion}
 		switch {
@@ -95,7 +99,7 @@ func (s *Server) registerHost(ctx context.Context, tok *hostToken, h proto.Hello
 			// asked the provider for it; match it by provider id.
 			if h.ProviderID != "" {
 				err = tx.QueryRow(ctx, `UPDATE hosts SET name = $2
-					WHERE provider_id = $1 AND state = 'provisioning' RETURNING id`, h.ProviderID, h.Name).Scan(&hostID)
+					WHERE provider_id = $1 AND state = 'provisioning' AND token_id = $3 RETURNING id`, h.ProviderID, h.Name, tok.ID).Scan(&hostID)
 				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 					return err
 				}
@@ -120,6 +124,8 @@ func (s *Server) registerHost(ctx context.Context, tok *hostToken, h proto.Hello
 			}
 		case err != nil:
 			return err
+		case !owned:
+			return fmt.Errorf("the name is in use by a host registered with another token: %+q", h.Name)
 		}
 		// Un-drain a host drained for outdated binaries once its binaries
 		// match again (its restart's ExecStartPre re-downloaded them):
@@ -146,7 +152,10 @@ func (s *Server) registerHost(ctx context.Context, tok *hostToken, h proto.Hello
 				drain_requested_at = CASE WHEN $10 THEN drain_requested_at ELSE NULL END,
 				exit_requested_at = CASE WHEN $10 THEN exit_requested_at ELSE NULL END,
 				labels = $2, arch = $3, capacity = $4, versions = $5, caches = $6,
-				local_snapshots = $7, provider_id = coalesce(nullif($8, ''), provider_id),
+				local_snapshots = $7,
+				-- luxd terminates a host it launched by this id: its own record stands.
+				provider_id = CASE WHEN provision_requested_at IS NOT NULL THEN coalesce(provider_id, nullif($8, ''))
+					ELSE coalesce(nullif($8, ''), provider_id) END,
 				capabilities = $11, capacity_epoch = capacity_epoch + 1,
 				registered_at = coalesce(registered_at, now()),
 				provisioned_at = coalesce(provisioned_at, now()),
