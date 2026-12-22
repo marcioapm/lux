@@ -49,7 +49,7 @@ func (s registryScope) prepare() (*registryScope, error) {
 	if p := spec.RegistryRepoPrefixProblem(s.repoPrefix); p != "" {
 		return nil, fmt.Errorf("registry prefix %q: %s", s.repoPrefix, p)
 	}
-	if s.token == "" {
+	if s.token == "" && !s.empty() {
 		return nil, errors.New("registry token is empty")
 	}
 	for _, e := range slices.Concat(s.read, s.push) {
@@ -59,18 +59,24 @@ func (s registryScope) prepare() (*registryScope, error) {
 	}
 	s.read = append([]string{}, s.read...)
 	s.push = append([]string{}, s.push...)
-	user := "AWS:" + s.token
-	s.red = NewRedactor(map[string]string{
-		"registry-token":     s.token,
-		"registry-auth":      user,
-		"registry-token-url": base64.RawURLEncoding.EncodeToString([]byte(s.token)),
-		"registry-auth-url":  base64.RawURLEncoding.EncodeToString([]byte(user)),
-	})
+	s.red = NewRedactor(nil)
+	if s.token != "" {
+		user := "AWS:" + s.token
+		s.red.Set(map[string]string{
+			"registry-token":     s.token,
+			"registry-auth":      user,
+			"registry-token-url": base64.RawURLEncoding.EncodeToString([]byte(s.token)),
+			"registry-auth-url":  base64.RawURLEncoding.EncodeToString([]byte(user)),
+		})
+	}
 	return &s, nil
 }
 
+// empty: the scope grants nothing, which takes no token to enforce.
+func (s *registryScope) empty() bool { return len(s.read)+len(s.push) == 0 }
+
 func (s *registryScope) ready() bool {
-	return s != nil && time.Until(s.expiresAt) > registryExpiryMargin
+	return s != nil && (s.empty() || time.Until(s.expiresAt) > registryExpiryMargin)
 }
 
 func (s *registryScope) authorization() string {

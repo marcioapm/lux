@@ -27,6 +27,11 @@ func testRegistryScope() registryScope {
 	}
 }
 
+// revokedRegistryScope takes all access away.
+func revokedRegistryScope() registryScope {
+	return registryScope{revision: 2, host: testRegistryHost, repoPrefix: testRegistryPrefix, region: testRegistryRegion}
+}
+
 func TestParseRegistryPath(t *testing.T) {
 	for _, tc := range []struct {
 		path string
@@ -183,16 +188,29 @@ func TestRegistryMountQuery(t *testing.T) {
 
 func TestRegistryScopePrepare(t *testing.T) {
 	for what, change := range map[string]func(*registryScope){
-		"host":   func(s *registryScope) { s.host = "registry.example.com/x" },
-		"region": func(s *registryScope) { s.region = "" },
-		"prefix": func(s *registryScope) { s.repoPrefix = "org/*" },
-		"token":  func(s *registryScope) { s.token = "" },
-		"path":   func(s *registryScope) { s.push = []string{"Team"} },
+		"host":                  func(s *registryScope) { s.host = "registry.example.com/x" },
+		"region":                func(s *registryScope) { s.region = "" },
+		"prefix":                func(s *registryScope) { s.repoPrefix = "org/*" },
+		"token":                 func(s *registryScope) { s.token = "" },
+		"token, read only":      func(s *registryScope) { s.token, s.push = "", nil },
+		"token, push only":      func(s *registryScope) { s.token, s.read = "", nil },
+		"host without access":   func(s *registryScope) { *s = revokedRegistryScope(); s.host = "" },
+		"region without access": func(s *registryScope) { *s = revokedRegistryScope(); s.region = "" },
+		"prefix without access": func(s *registryScope) { *s = revokedRegistryScope(); s.repoPrefix = "" },
+		"path":                  func(s *registryScope) { s.push = []string{"Team"} },
 	} {
 		s := testRegistryScope()
 		change(&s)
 		if _, err := s.prepare(); err == nil || strings.Contains(err.Error(), testRegistryToken) {
 			t.Errorf("bad %s: %v", what, err)
 		}
+	}
+	revoked := revokedRegistryScope()
+	s, err := revoked.prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.red.pats) != 0 {
+		t.Errorf("without a token, redacts %q", s.red.pats)
 	}
 }

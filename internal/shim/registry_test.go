@@ -867,6 +867,41 @@ func TestRegistryProxyAbortAsTheBodyEnds(t *testing.T) {
 	}
 }
 
+func TestRegistryProxyRevoke(t *testing.T) {
+	f := newRegistryFakes(t)
+	body, done := f.openPatch("team/app")
+	io.WriteString(body, "hello")
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+		if ecr, _ := f.seen(); len(ecr) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the upload did not reach the registry")
+		}
+	}
+	f.setScope(revokedRegistryScope())
+	if a := await(t, "the upload's answer", done); a.status != 403 || a.ociError() != ociDenied {
+		t.Errorf("upload in flight: %v", a)
+	}
+	expired := revokedRegistryScope()
+	expired.expiresAt = time.Now().Add(-time.Hour)
+	for _, s := range []registryScope{revokedRegistryScope(), expired} {
+		f.setScope(s)
+		for _, r := range [][2]string{{"GET", "manifests/v1"}, {"PUT", "manifests/v1"}, {"GET", "blobs/" + testDigest}, {"POST", "blobs/uploads/"}} {
+			if a := f.do(r[0], "/v2/team/app/"+r[1], ""); a.status != 403 || a.ociError() != ociDenied {
+				t.Errorf("%v: %v", r, a)
+			}
+		}
+		if a := f.do("GET", "/v2/", ""); a.status != 200 {
+			t.Errorf("ping: %v", a)
+		}
+		if a := f.do("GET", registryStatusPath, ""); a.body != `{"revision":2,"ready":true,"read":[],"push":[]}` {
+			t.Errorf("status: %v", a)
+		}
+	}
+	f.nothingForwarded("after revoking")
+}
+
 // inflight waits for the handlers of answered requests to return.
 func (f *registryFakes) inflight() int {
 	n := 0
