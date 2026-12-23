@@ -158,7 +158,6 @@ func newRemovingFixture(t *testing.T) *finishFixture {
 	f := newFinishFixture(t)
 	f.serveUploads(t)
 	writeFile(t, f.bin+".holdrm", "")
-	t.Cleanup(f.releaseRemove)
 	f.release()
 	f.exitedAsSupervised(context.Background())
 	f.waitFile(t, f.bin+".removing")
@@ -262,8 +261,12 @@ func TestStaleEpochDoesNotKillTheNextEpochsContainer(t *testing.T) {
 	writeFile(t, f.bin+".ctr", "ctr-2")
 	f.nackHeld()
 	// The fence's kill runs in its own goroutine: wait for it, then
-	// require it to be the only one.
-	f.waitFile(t, f.bin+".killed")
+	// require it to be the only one. The shell creates the file before it
+	// writes the id.
+	waitFor(t, "the fence killed nothing", func() bool {
+		b, _ := os.ReadFile(f.bin + ".killed")
+		return len(b) > 0
+	})
 	if b, _ := os.ReadFile(f.bin + ".killed"); string(b) != "ctr-1\n" {
 		t.Errorf("killed %q, want epoch 1's own ctr-1 only; podman:\n%s", b, f.podmanLog())
 	}
@@ -677,7 +680,6 @@ func TestFencedStartingPlacementStopsItsStart(t *testing.T) {
 	f.r.placements = map[string]*placement{}
 	f.r.mu.Unlock()
 	writeFile(t, f.bin+".holdnet", "")
-	t.Cleanup(func() { _ = os.Remove(f.bin + ".holdnet") })
 	p2 := f.assignEpoch(t, 2)
 	f.waitFile(t, f.bin+".netcreating")
 	p2.markStale()

@@ -3,11 +3,14 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -162,12 +165,51 @@ esac
 		}
 	})
 	wg.Go(func() { r.heartbeatLoop(ctx) })
+	waitStarted := trackGoroutines(t, dir)
 	t.Cleanup(func() {
+		// End every hold, and keep luxd answering until the placements
+		// have ended: they retry an unanswered report for ever.
 		f.release()
+		for _, hold := range []string{".holdrm", ".holdnet", ".failvolrm"} {
+			_ = os.Remove(bin + hold)
+		}
+		f.mu.Lock()
+		f.holdObservation = ""
+		f.mu.Unlock()
+		f.ackHeld()
+		waitStarted()
 		cancel()
 		wg.Wait()
 	})
 	return f
+}
+
+// trackGoroutines labels the test's goroutine with id; the returned func
+// waits for every goroutine started from it since, and fails the test with
+// their stacks if any is left after 10 s. One fixture per test: a second
+// would replace the label. Labels are inherited, so this also covers what
+// nothing else waits for, such as a fence's kill, but not a time.AfterFunc
+// callback (armReclaimKill).
+func trackGoroutines(t *testing.T, id string) (wait func()) {
+	const key = "runner-test-fixture"
+	pprof.SetGoroutineLabels(pprof.WithLabels(context.Background(), pprof.Labels(key, id)))
+	label := fmt.Sprintf("%q:%q", key, id)
+	return func() {
+		t.Helper()
+		pprof.SetGoroutineLabels(context.Background())
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+			var profile strings.Builder
+			_ = pprof.Lookup("goroutine").WriteTo(&profile, 1)
+			running := slices.DeleteFunc(strings.Split(profile.String(), "\n\n"), func(g string) bool { return !strings.Contains(g, label) })
+			if len(running) == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("goroutines the test started are still running:\n%s", strings.Join(running, "\n\n"))
+				return
+			}
+		}
+	}
 }
 
 func (f *finishFixture) release() { _ = os.WriteFile(f.bin+".release", nil, 0o600) }
