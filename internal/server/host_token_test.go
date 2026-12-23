@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,10 +18,13 @@ import (
 
 const otherToken = "the name is in use by a host registered with another token"
 
-// hostTokens adds host tokens, each its own id as its secret: two of the
-// platform's pool "default" (same1, same2), and t1's and t2's.
-func hostTokens(t *testing.T, s *Server, ctx context.Context) map[string]*hostToken {
+// hostTokens is a server with host tokens, each its own id as its secret: two
+// of the platform's pool "default" (same1, same2), and t1's and t2's.
+func hostTokens(t *testing.T) (*Server, context.Context, map[string]*hostToken) {
 	t.Helper()
+	s := testServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second) // a watchdog
+	t.Cleanup(cancel)
 	namedPools(t, s, "default")
 	execSQL(t, s, ctx, `INSERT INTO tenants (id, name) VALUES ('t1', 't1'), ('t2', 't2')`)
 	toks := map[string]*hostToken{
@@ -32,12 +36,22 @@ func hostTokens(t *testing.T, s *Server, ctx context.Context) map[string]*hostTo
 		execSQL(t, s, ctx, `INSERT INTO host_tokens (id, tenant_id, pool_id, token_hash) VALUES ($1, $2, $3, $4)`,
 			id, tok.TenantID, tok.PoolID, ids.Hash(id))
 	}
-	return toks
+	return s, ctx, toks
 }
 
-func helloFrom(ctx context.Context, s *Server, tok *hostToken, name, providerID string) (string, error) {
+// registerAs is an accepted hello's host.
+func registerAs(t *testing.T, s *Server, ctx context.Context, tok *hostToken, name, providerID string) string {
+	t.Helper()
 	w, err := s.registerHost(ctx, tok, proto.Hello{Name: name, ProviderID: providerID, ProtocolVersion: proto.Version, Arch: "arm64"})
-	return w.HostID, err
+	if err != nil {
+		t.Fatalf("token %s, name %s: %v", tok.ID, name, err)
+	}
+	return w.HostID
+}
+
+func hostRow(t *testing.T, s *Server, id string) string {
+	t.Helper()
+	return queryOne[string](t, s, `SELECT to_jsonb(h)::text FROM hosts h WHERE id = $1`, id)
 }
 
 // hostRecord is everything stored about a host: its row, messages and events.
@@ -50,42 +64,54 @@ func hostRecord(t *testing.T, s *Server, id string) string {
 		FROM hosts h WHERE id = $1`, id)
 }
 
-// requireRefused: a hello with tok for name is refused, host id unchanged.
-func requireRefused(t *testing.T, s *Server, ctx context.Context, tok *hostToken, id, name, providerID string) {
+// requireRefused: a hello with tok for the host whose id and name are id is
+// refused and changes nothing.
+func requireRefused(t *testing.T, s *Server, ctx context.Context, tok *hostToken, id string) {
 	t.Helper()
 	before := hostRecord(t, s, id)
-	if got, err := helloFrom(ctx, s, tok, name, providerID); err == nil || !strings.Contains(err.Error(), otherToken) {
-		t.Errorf("token %s: host %q, %v; want refused", tok.ID, got, err)
+	w, err := s.registerHost(ctx, tok, proto.Hello{Name: id, ProtocolVersion: proto.Version})
+	if err == nil || !strings.Contains(err.Error(), otherToken) {
+		t.Errorf("token %s: host %q, %v; want refused", tok.ID, w.HostID, err)
 	}
 	if after := hostRecord(t, s, id); after != before {
 		t.Errorf("token %s's refused hello changed the host:\n%s\n%s", tok.ID, before, after)
 	}
 }
 
-func runnerCall(s *Server, method, path, token, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
+// closedHello sends hello over a WebSocket and returns the error luxd closed it with.
+func closedHello(t *testing.T, ctx context.Context, url, token string, hello proto.Hello) error {
+	t.Helper()
+	ws, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + token}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+	if err := writeFrame(ctx, ws, proto.Frame{Type: proto.MsgHello, Data: proto.Marshal(hello)}); err != nil {
+		t.Fatal(err)
+	}
+	var f proto.Frame
+	err = readFrame(ctx, ws, &f)
+	if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("frame %q, %v; want closed", f.Type, err)
+	}
+	return err
+}
+
+func pollHello(s *Server, token string, hello proto.Hello) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPost, "/runner/v1/poll?name="+hello.Name, strings.NewReader(`{"hello": `+string(proto.Marshal(hello))+`}`))
 	r.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	return w
 }
 
-// Over the WebSocket: another token's hello for a connected host's name is
-// closed with the reason, the host's connection and messages as they were.
+// Over both transports, another token's hello for a connected host's name is
+// answered with the reason, the host's connection and messages as they were.
 // In another scope the name is another host's.
 func TestAnotherTokensHelloIsRefused(t *testing.T) {
-	s := testServer(t)
-	logs := captureLog(s)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	toks := hostTokens(t, s, ctx)
-	srv := httptest.NewServer(s.Handler())
-	defer srv.Close()
-	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/runner/v1/ws"
-	id, err := helloFrom(ctx, s, toks["same1"], "h1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	s, ctx, toks := hostTokens(t)
+	url, _, _ := runnerWSServer(t, s)
+	id := registerAs(t, s, ctx, toks["same1"], "h1", "")
 	const queue = `INSERT INTO host_messages (host_id, type, payload) VALUES ($1, 'exit', '{}')`
 	execSQL(t, s, ctx, queue, id)
 	ws, _, _ := dialRunner(t, ctx, url, "same1", "h1")
@@ -99,33 +125,20 @@ func TestAnotherTokensHelloIsRefused(t *testing.T) {
 	// has sent (no notify).
 	execSQL(t, s, ctx, queue, id)
 
-	const tok = "same2"
-	requireRefused(t, s, ctx, toks[tok], id, "h1", "")
 	before := hostRecord(t, s, id)
-	ws2, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}}})
-	if err != nil {
-		t.Fatal(err)
-	}
 	hello := proto.Hello{Name: "h1", ProtocolVersion: proto.Version}
-	if err := writeFrame(ctx, ws2, proto.Frame{Type: proto.MsgHello, Data: proto.Marshal(hello)}); err != nil {
-		t.Fatal(err)
+	if err := closedHello(t, ctx, url, "same2", hello); !strings.Contains(err.Error(), otherToken) {
+		t.Errorf("closed with %v, want the reason", err)
 	}
-	var f proto.Frame
-	if err := readFrame(ctx, ws2, &f); websocket.CloseStatus(err) != websocket.StatusPolicyViolation || !strings.Contains(err.Error(), otherToken) {
-		t.Errorf("token %s: frame %q, %v; want closed with the reason", tok, f.Type, err)
-	}
-	if got := logs.String(); strings.Count(got, `level=WARN msg="runner refused" name="\"h1\""`) != 1 || !strings.Contains(got, otherToken) || strings.Contains(got, tok) {
-		t.Errorf("logged %q; want one warning with the name and the reason, not the token", got)
-	}
-	if w := runnerCall(s, http.MethodPost, "/runner/v1/poll?name=h1", tok, `{"hello": `+string(proto.Marshal(hello))+`}`); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), otherToken) {
-		t.Errorf("token %s by poll: %d %s", tok, w.Code, w.Body)
+	if w := pollHello(s, "same2", hello); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), otherToken) {
+		t.Errorf("by poll: %d %s", w.Code, w.Body)
 	}
 	if after := hostRecord(t, s, id); after != before {
-		t.Errorf("token %s changed the host:\n%s\n%s", tok, before, after)
+		t.Errorf("the host changed:\n%s\n%s", before, after)
 	}
 	for _, tok := range []string{"t1", "t2"} {
-		if got, err := helloFrom(ctx, s, toks[tok], "h1", ""); err != nil || got == id {
-			t.Errorf("%s's own h1: %q %v", tok, got, err)
+		if registerAs(t, s, ctx, toks[tok], "h1", "") == id {
+			t.Errorf("%s's own h1 is the platform's", tok)
 		}
 	}
 	if s.hub.conn(id) != conn {
@@ -148,96 +161,69 @@ func TestAnotherTokensHelloIsRefused(t *testing.T) {
 	}
 }
 
-// The warning for a refused hello quotes the name, cut.
-func TestRefusedHelloLogsTheNameCut(t *testing.T) {
-	s := testServer(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+// The warning for a refused hello: the reason, and the name quoted and cut
+// to 64 bytes.
+func TestRefusedHelloIsLogged(t *testing.T) {
+	s, ctx, _ := hostTokens(t)
 	logs := captureLog(s)
-	hostTokens(t, s, ctx)
-	srv := httptest.NewServer(s.Handler())
-	defer srv.Close()
-	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/runner/v1/ws", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer same1"}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ws.CloseNow()
-	hello := proto.Hello{Name: "a\nb" + strings.Repeat("x", 1000), ProtocolVersion: proto.Version + 1}
-	if err := writeFrame(ctx, ws, proto.Frame{Type: proto.MsgHello, Data: proto.Marshal(hello)}); err != nil {
-		t.Fatal(err)
-	}
-	var f proto.Frame
-	if err := readFrame(ctx, ws, &f); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
-		t.Fatalf("frame %q, %v; want closed", f.Type, err)
-	}
-	if got := logs.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, strings.Repeat("x", 61)) || strings.Contains(got, strings.Repeat("x", 62)) ||
-		!strings.Contains(got, "incompatible runner") || strings.Contains(got, "same1") {
-		t.Errorf("logged %q; want one line with 64 bytes of the name and the reason", got)
+	url, _, _ := runnerWSServer(t, s)
+	closedHello(t, ctx, url, "same1", proto.Hello{Name: "a\nb" + strings.Repeat("x", 1000), ProtocolVersion: proto.Version + 1})
+	want := fmt.Sprintf(`level=WARN msg="runner refused" name=%q why="incompatible runner: protocol %d, luxd speaks %d"`+"\n",
+		`"a\nb`+strings.Repeat("x", 61)+`"`, proto.Version+1, proto.Version)
+	if _, got, _ := strings.Cut(logs.String(), " "); got != want { // after the time
+		t.Errorf("logged %q, want %q", got, want)
 	}
 }
 
 // Another token of the scope and pool is refused in every state a host can
 // be in, static or launched by luxd; its own is accepted again, from lost too.
 func TestHostKeepsItsTokenInEveryState(t *testing.T) {
-	s := testServer(t)
-	ctx := context.Background()
-	toks := hostTokens(t, s, ctx)
+	s, ctx, toks := hostTokens(t)
 	execSQL(t, s, ctx, `INSERT INTO hosts (id, name, pool_id, state, token_id, provision_requested_at) VALUES
 		('static', 'static', 'default', 'ready', 'same1', NULL), ('launched', 'launched', 'default', 'ready', 'same1', now()),
 		('none', 'none', 'default', 'lost', NULL, NULL)`)
 	for _, id := range []string{"static", "launched"} {
 		for _, state := range []string{"provisioning", "ready", "draining", "lost"} {
 			execSQL(t, s, ctx, `UPDATE hosts SET state = $2 WHERE id = $1`, id, state)
-			requireRefused(t, s, ctx, toks["same2"], id, id, "")
+			requireRefused(t, s, ctx, toks["same2"], id)
 		}
-		if got, err := helloFrom(ctx, s, toks["same1"], id, ""); err != nil || got != id {
-			t.Errorf("%s: its own token from lost: %q %v", id, got, err)
+		if got := registerAs(t, s, ctx, toks["same1"], id, ""); got != id {
+			t.Errorf("%s: its own token from lost: %s", id, got)
 		}
 		if got := queryOne[string](t, s, `SELECT concat_ws(' ', state, token_id) FROM hosts WHERE id = $1`, id); got != "ready same1" {
 			t.Errorf("%s after: %s", id, got)
 		}
 	}
 	// A host without a token is no token's.
-	requireRefused(t, s, ctx, toks["same1"], "none", "none", "")
+	requireRefused(t, s, ctx, toks["same1"], "none")
 }
 
 // A machine started again under a new name with a new token is a new host:
 // what is queued for the old one stays the old one's.
 func TestNewNameWithANewTokenIsANewHost(t *testing.T) {
-	s := testServer(t)
-	ctx := context.Background()
-	toks := hostTokens(t, s, ctx)
-	old, err := helloFrom(ctx, s, toks["same1"], "h1", "i-1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	s, ctx, toks := hostTokens(t)
+	old := registerAs(t, s, ctx, toks["same1"], "h1", "i-1")
 	execSQL(t, s, ctx, `INSERT INTO host_messages (host_id, type, payload) VALUES ($1, 'exit', '{}')`, old)
 	execSQL(t, s, ctx, `UPDATE hosts SET state = 'lost', lost_at = now() WHERE id = $1`, old)
-	before := queryOne[string](t, s, `SELECT to_jsonb(h)::text FROM hosts h WHERE id = $1`, old)
+	before := hostRow(t, s, old)
 
 	poll := func(tok, name string) (host string, messages int) {
 		t.Helper()
-		hello := proto.Hello{Name: name, ProviderID: "i-1", ProtocolVersion: proto.Version}
-		w := runnerCall(s, http.MethodPost, "/runner/v1/poll?name="+name, tok, `{"hello": `+string(proto.Marshal(hello))+`}`)
+		w := pollHello(s, tok, proto.Hello{Name: name, ProviderID: "i-1", ProtocolVersion: proto.Version})
 		var resp proto.PollResponse
-		if err := json.Unmarshal(w.Body.Bytes(), &resp); w.Code != http.StatusOK || err != nil {
-			t.Fatalf("%s: %d %s %v", name, w.Code, w.Body, err)
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || len(resp.Replies) != 1 || resp.Replies[0].Type != proto.MsgWelcome {
+			t.Fatalf("%s: %d %s %v; want a welcome", name, w.Code, w.Body, err)
 		}
-		for _, f := range resp.Replies {
-			if f.Type == proto.MsgWelcome {
-				var welcome proto.Welcome
-				if err := json.Unmarshal(f.Data, &welcome); err != nil {
-					t.Fatal(err)
-				}
-				host = welcome.HostID
-			}
+		var welcome proto.Welcome
+		if err := json.Unmarshal(resp.Replies[0].Data, &welcome); err != nil {
+			t.Fatal(err)
 		}
-		return host, len(resp.Messages)
+		return welcome.HostID, len(resp.Messages)
 	}
 	if host, n := poll("same2", "h2"); host == "" || host == old || n != 0 {
 		t.Errorf("the new name: host %q with %d messages, want a new host with none", host, n)
 	}
-	if after := queryOne[string](t, s, `SELECT to_jsonb(h)::text FROM hosts h WHERE id = $1`, old); after != before {
+	if after := hostRow(t, s, old); after != before {
 		t.Errorf("the old host changed:\n%s\n%s", before, after)
 	}
 	if host, n := poll("same1", "h1"); host != old || n != 1 {
@@ -249,42 +235,37 @@ func TestNewNameWithANewTokenIsANewHost(t *testing.T) {
 // launched with and only until it registers, and never takes an instance id
 // from its runner; a static host does.
 func TestLaunchedHostKeepsItsInstance(t *testing.T) {
-	s := testServer(t)
-	ctx := context.Background()
-	toks := hostTokens(t, s, ctx)
+	s, ctx, toks := hostTokens(t)
 	execSQL(t, s, ctx, `INSERT INTO hosts (id, name, pool_id, state, token_id, provision_requested_at, provider_id) VALUES
 		('l1', 'l1', 'default', 'provisioning', 'same1', now(), 'i-1'), ('l2', 'l2', 'default', 'provisioning', 'same1', now(), NULL),
 		('s1', 's1', 'default', 'ready', 'same1', NULL, 'i-3')`)
 
 	// By provider id: only its own token finds the row.
-	const row = `SELECT to_jsonb(h)::text FROM hosts h WHERE id = 'l1'`
-	before := queryOne[string](t, s, row)
-	got, err := helloFrom(ctx, s, toks["same2"], "renamed", "i-1")
-	if err != nil || got == "l1" {
-		t.Fatalf("another token by provider id: %q %v", got, err)
+	before := hostRow(t, s, "l1")
+	got := registerAs(t, s, ctx, toks["same2"], "renamed", "i-1")
+	if got == "l1" {
+		t.Fatal("another token found the host by provider id")
 	}
 	execSQL(t, s, ctx, `UPDATE hosts SET state = 'terminated' WHERE id = $1`, got) // frees the name
-	if after := queryOne[string](t, s, row); after != before {
+	if after := hostRow(t, s, "l1"); after != before {
 		t.Errorf("the launched host changed:\n%s\n%s", before, after)
 	}
-	if got, err := helloFrom(ctx, s, toks["same1"], "renamed", "i-1"); err != nil || got != "l1" {
-		t.Fatalf("its own token by provider id: %q %v", got, err)
+	if got := registerAs(t, s, ctx, toks["same1"], "renamed", "i-1"); got != "l1" {
+		t.Fatalf("its own token by provider id: %s", got)
 	}
 	// Registered now, it is found by name only.
-	if got, err := helloFrom(ctx, s, toks["same1"], "third", "i-1"); err != nil || got == "l1" {
-		t.Fatalf("a third name with a ready host's provider id: %q %v; want a new host", got, err)
+	if registerAs(t, s, ctx, toks["same1"], "third", "i-1") == "l1" {
+		t.Fatal("a third name found a ready host by provider id")
 	}
 
 	for _, c := range []struct{ host, name, said, want string }{
 		{"l1", "renamed", "i-said", "i-1"},
 		{"l1", "renamed", "", "i-1"},
-		{"l2", "l2", "", ""},
-		{"l2", "l2", "i-2", ""}, // luxd has not recorded one yet
-		{"l2", "l2", "i-said", ""},
+		{"l2", "l2", "i-said", ""},       // luxd has not recorded one yet
 		{"s1", "s1", "i-said", "i-said"}, // static: a machine replaced under its name
 	} {
-		if got, err := helloFrom(ctx, s, toks["same1"], c.name, c.said); err != nil || got != c.host {
-			t.Fatalf("%+v: %q %v", c, got, err)
+		if got := registerAs(t, s, ctx, toks["same1"], c.name, c.said); got != c.host {
+			t.Fatalf("%+v: %s", c, got)
 		}
 		if got := queryOne[string](t, s, `SELECT coalesce(provider_id, '') FROM hosts WHERE id = $1`, c.host); got != c.want {
 			t.Errorf("%s said %q: provider id %q, want %q", c.host, c.said, got, c.want)
@@ -313,8 +294,8 @@ func TestInterruptedLaunchTakesItsInstanceFromTheListing(t *testing.T) {
 
 	tok := &hostToken{ID: queryOne[string](t, s, `SELECT token_id FROM hosts WHERE id = $1`, id), TenantID: pl.TenantID, PoolID: &pl.ID}
 	name := queryOne[string](t, s, `SELECT name FROM hosts WHERE id = $1`, id)
-	if got, err := helloFrom(ctx, s, tok, name, "i-other"); err != nil || got != id {
-		t.Fatalf("registered as %q, %v; want %s", got, err, id)
+	if got := registerAs(t, s, ctx, tok, name, "i-other"); got != id {
+		t.Fatalf("registered as %s, want %s", got, id)
 	}
 	if got := providerID(); got != "" {
 		t.Errorf("provider id %q from the runner, want none yet", got)

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,7 +36,6 @@ func TestRefusedRunnerKeepsTrying(t *testing.T) {
 				if err != nil {
 					return
 				}
-				defer ws.CloseNow()
 				var f proto.Frame
 				_ = readFrame(r.Context(), ws, &f)
 				ws.Close(websocket.StatusPolicyViolation, reason)
@@ -44,27 +44,31 @@ func TestRefusedRunnerKeepsTrying(t *testing.T) {
 			var logs bytes.Buffer // read once the loop ended
 			dir := t.TempDir()
 			p := &placement{runID: "r1", epoch: 1}
-			r := &Runner{cfg: Config{URL: srv.URL, Name: "h1", DataDir: dir, ForcePoll: poll}, log: slog.New(slog.NewTextHandler(&logs, nil)),
-				pm: &podman.Podman{Bin: "/bin/false"}, placements: map[string]*placement{"r1": p}, git: gitws.New(dir)}
+			r := &Runner{
+				cfg:        Config{URL: srv.URL, Name: "h1", DataDir: dir, ForcePoll: poll},
+				log:        slog.New(slog.NewTextHandler(&logs, nil)),
+				pm:         &podman.Podman{Bin: "/bin/false"},
+				placements: map[string]*placement{"r1": p},
+				git:        gitws.New(dir),
+			}
 			r.api = newAPI(srv.URL, "tok", "h1")
 			r.conn = newConn(r)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			ended := make(chan struct{})
-			go func() { r.conn.loop(ctx); close(ended) }()
+			var loop sync.WaitGroup
+			loop.Go(func() { r.conn.loop(ctx) })
 			var at [3]time.Time
 			for i := range at {
 				select {
 				case at[i] = <-tried:
-				case <-ended:
-					t.Fatal("the loop ended")
 				case <-time.After(10 * time.Second):
 					t.Fatal("no further attempt")
 				}
 			}
 			cancel()
-			<-ended
-			if first, second := at[1].Sub(at[0]), at[2].Sub(at[1]); first < 300*time.Millisecond || second < 700*time.Millisecond {
+			loop.Wait()
+			first, second := at[1].Sub(at[0]), at[2].Sub(at[1])
+			if first < 300*time.Millisecond || second < 700*time.Millisecond {
 				t.Errorf("waits %s, %s: no backoff", first, second)
 			}
 			if n := strings.Count(logs.String(), reason); n < 2 {

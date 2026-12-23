@@ -124,7 +124,7 @@ func TestUnreadableSSOAnswer(t *testing.T) {
 	_, retrieve := cfg.Credentials.Retrieve(t.Context())
 	_, call := sts.NewFromConfig(cfg).GetCallerIdentity(t.Context(), nil)
 	for _, err := range []error{retrieve, call} {
-		if err == nil || !strings.Contains(err.Error(), errUnreadable.Error()) || strings.Contains(err.Error(), "SENTINEL") {
+		if err == nil || !strings.Contains(err.Error(), "could not be read (it is not shown)") || strings.Contains(err.Error(), "SENTINEL") {
 			t.Errorf("error %v: want it to say the answer is not shown, and not show it", err)
 		}
 		if de := (*smithy.DeserializationError)(nil); errors.As(err, &de) {

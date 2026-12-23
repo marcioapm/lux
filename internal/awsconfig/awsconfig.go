@@ -1,12 +1,7 @@
 // Package awsconfig loads the AWS configuration for every AWS client lux
-// has. Three kinds of error from retrieving that configuration's
-// credentials can quote the answer they came from, and are replaced with a
-// fixed text: a credential_process that failed or whose output could not be
-// read, an error status of the container credentials endpoint, and an answer
-// the SDK could not deserialize (smithy.DeserializationError: SSO's and
-// STS's among them). Every other error stays in full, AWS's own refusals
-// included, and so do the errors of the calls the clients then make: a
-// caller whose answers carry credentials withholds those itself.
+// has, and keeps credentials out of the errors of retrieving them. The
+// errors of the calls the clients then make are not touched: a caller whose
+// answers carry credentials withholds those itself.
 package awsconfig
 
 import (
@@ -20,8 +15,8 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-// Load is config.LoadDefaultConfig, except for the errors of the returned
-// config's credentials: the three kinds above are replaced, not wrapped.
+// Load is config.LoadDefaultConfig, except that the errors of the returned
+// config's credentials go through withoutOutput.
 func Load(ctx context.Context, optFns ...func(*config.LoadOptions) error) (aws.Config, error) {
 	cfg, err := config.LoadDefaultConfig(ctx, optFns...)
 	if err != nil {
@@ -45,29 +40,25 @@ func (p provider) Retrieve(ctx context.Context) (aws.Credentials, error) {
 	return creds, withoutOutput(err)
 }
 
-var (
-	errProcess    = errors.New("credential_process failed (its output is not shown)")
-	errUnreadable = errors.New("the answer to a request for credentials could not be read (it is not shown)")
-)
-
+// withoutOutput replaces, not wraps, the SDK's errors that can quote the
+// answer they came from. Every other error stays in full.
 func withoutOutput(err error) error {
 	if pe := (*processcreds.ProviderError)(nil); errors.As(err, &pe) {
-		return errProcess
+		return errors.New("credential_process failed (its output is not shown)")
 	}
-	if ee := endpointError(nil); errors.As(err, &ee) {
+	// endpointcreds' EndpointError, whose package is internal to the SDK: no
+	// other error of its has both a status and a code.
+	var ee interface {
+		smithy.APIError
+		HTTPStatusCode() int
+	}
+	if errors.As(err, &ee) {
 		return endpointStatus(ee.HTTPStatusCode())
 	}
 	if de := (*smithy.DeserializationError)(nil); errors.As(err, &de) {
-		return errUnreadable
+		return errors.New("the answer to a request for credentials could not be read (it is not shown)")
 	}
 	return err
-}
-
-// endpointError matches endpointcreds' EndpointError, whose package is
-// internal to the SDK: no other error of its has both a status and a code.
-type endpointError interface {
-	smithy.APIError
-	HTTPStatusCode() int
 }
 
 // endpointStatus keeps the status as a method too: the SDK retries by it.
