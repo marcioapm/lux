@@ -21,6 +21,7 @@ import (
 	awsec2 "github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 
+	"github.com/marcioapm/lux/internal/awsconfig"
 	"github.com/marcioapm/lux/internal/server"
 )
 
@@ -48,7 +49,7 @@ func (p *Prices) ec2Client(ctx context.Context, region string) (*awsec2.Client, 
 	if c := p.ec2[region]; c != nil {
 		return c, nil
 	}
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
+	cfg, err := awsconfig.Load(ctx, config.WithRegion(region))
 	if err != nil {
 		return nil, fmt.Errorf("ec2 pricing configuration: %w", err)
 	}
@@ -115,7 +116,7 @@ func (p *Prices) OnDemand(ctx context.Context, region, instanceType string) (ser
 // getProducts uses the AWS SDK v2 configuration and SigV4 signer. The Pricing
 // service is JSON 1.1, so it needs no extra service module in go.mod.
 func (p *Prices) getProducts(ctx context.Context, in, out any) error {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(p.pricingRegion))
+	cfg, err := awsconfig.Load(ctx, config.WithRegion(p.pricingRegion))
 	if err != nil {
 		return fmt.Errorf("ec2 GetProducts configuration: %w", err)
 	}

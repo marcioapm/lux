@@ -25,6 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
+	"github.com/marcioapm/lux/internal/awsconfig"
 	"github.com/marcioapm/lux/internal/proto"
 )
 
@@ -60,7 +61,7 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 		load = append(load, config.WithCredentialsProvider(
 			credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, "")))
 	}
-	awsCfg, err := config.LoadDefaultConfig(ctx, load...)
+	awsCfg, err := awsconfig.Load(ctx, load...)
 	if err != nil {
 		return nil, fmt.Errorf("blob: aws config: %w", err)
 	}

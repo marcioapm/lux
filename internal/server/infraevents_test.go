@@ -885,7 +885,8 @@ func TestPoolRemovedDuringALaunchDrainsTheHost(t *testing.T) {
 			if n := queryOne[int](t, s, `SELECT count(*) FROM host_events WHERE host_id = $1 AND type = $2`, hostID, evDrainRequested); n != 1 {
 				t.Fatalf("%d host.drain_requested events, want 1", n)
 			}
-			w, err := s.registerHost(ctx, &hostToken{ID: "tok1", TenantID: new("t1"), PoolID: new("pool1")},
+			tokID := queryOne[string](t, s, `SELECT token_id FROM hosts WHERE id = $1`, hostID)
+			w, err := s.registerHost(ctx, &hostToken{ID: tokID, TenantID: new("t1"), PoolID: new("pool1")},
 				proto.Hello{Name: "burst-new", ProtocolVersion: proto.Version, Arch: "arm64", ProviderID: "i-held", Capacity: proto.Capacity{Runs: 2}})
 			if err != nil || w.HostID != hostID {
 				t.Fatalf("registration: %v (host %s, want %s)", err, w.HostID, hostID)

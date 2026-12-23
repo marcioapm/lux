@@ -1328,6 +1328,7 @@ func TestRegistryMintDoesNotBlockDelivery(t *testing.T) {
 	defer close(release)
 	raw := ids.Secret("luxh")
 	execSQL(t, s, ctx, `INSERT INTO host_tokens (id, pool_id, token_hash) VALUES ('tok1', $1, $2)`, poolID(t, s, "default", ""), ids.Hash(raw))
+	ownHosts(t, s, ctx, "tok1")
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
 	wctx, cancel := context.WithTimeout(ctx, 60*time.Second) // a watchdog, not a bound under test

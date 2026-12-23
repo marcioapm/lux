@@ -158,11 +158,10 @@ are in the linked pages.
   in live WebSocket and unix-socket messages that are never stored or
   logged. luxd sends it only to the host holding the Run's current
   placement, at that epoch. This rests on the trust between hosts: those
-  registered with tokens of the same tenant, or of the platform, trust one
-  another. The workload never sees the token: lux-shim's proxy checks each
-  request against the grant and adds it on the way out; as with services,
-  the shim is not dumpable. Ending the Run forgets the token but does not
-  revoke it at AWS.
+  registered with the same token trust one another. The workload never sees
+  the token: lux-shim's proxy checks each request against the grant and adds
+  it on the way out; as with services, the shim is not dumpable. Ending the
+  Run forgets the token but does not revoke it at AWS.
 
 ## Previews
 
@@ -232,3 +231,5 @@ domain ([Operators](operators.md#previews)). What protects that:
   luxd and presigned URLs.
 - **Runners** authenticate with host tokens (`luxd admin
   create-host-token`), scoped to a tenant or the platform and a pool.
+  Which token a host's name belongs to, and how to give a host a new one:
+  [Operations](operations.md#hosts).

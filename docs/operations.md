@@ -857,6 +857,39 @@ Host tokens come from `luxd admin create-host-token --tenant T [--pool P]
 [--label k=v]`. Restarting `lux-runner` does not touch running containers
 (Podman is daemonless). The new runner re-adopts them.
 
+A host's name belongs to the token that registered it. Within a tenant (or
+the platform), luxd refuses a runner that says the name with another token
+until the host is `terminated`, which only hosts luxd launched ever are. A
+refused runner logs why, keeps its containers and keeps trying, but gives up
+its pending uploads for good. Hosts that share a token are not told apart,
+so give each host its own where that matters.
+
+To give a static host a new token, start it under a new name:
+
+1. Create a token for the same tenant and pool, with the old token's
+   `--label`s.
+2. Drain the host (`lux hosts drain`), and wait until its Runs have ended
+   and their placements are uploaded (`uploadedAt` in `lux get -o json`).
+   Do not wait for a placement that was lost, never started or whose
+   snapshot failed (`snapshot.failed`): it may never be uploaded. Without
+   the wait, the runner stops the containers that still run, and snapshots
+   not yet reported and uploads not yet finished are lost for good.
+3. Stop `lux-runner`, and set the new token **and a new `--name`**
+   (`LUX_HOST_TOKEN` and `LUX_HOST_NAME` in `/etc/lux/runner.env` on a host
+   the bootstrap script set up).
+4. Where data transfer is priced, reboot the machine: its traffic is counted
+   since boot, and the new host would be charged for all of it again.
+5. Start `lux-runner`.
+
+luxd sees a new host, not drained, with the pool's default prices. The old
+one shows as lost once its lease runs out; until then, a tenant at its host
+quota has the new name refused, and the runner keeps trying. The old token
+keeps working for the old name: no command revokes a static host's token.
+
+**Upgrading**: a runner whose token was changed under the same name before
+this release is refused. Start it with its first token, the one that
+registered the name, or under a new name as above.
+
 ### Disk pressure
 
 Disk limits are measured, not filesystem quotas, and a Run may stay over

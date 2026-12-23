@@ -83,6 +83,13 @@ func testHostToken(t *testing.T, s *Server, ctx context.Context) *hostToken {
 	return &hostToken{ID: "tok1"}
 }
 
+// ownHosts gives the hosts a test inserted without a token tok's: a host's
+// name belongs to the token that registered it.
+func ownHosts(t *testing.T, s *Server, ctx context.Context, tok string) {
+	t.Helper()
+	execSQL(t, s, ctx, `UPDATE hosts SET token_id = $1 WHERE token_id IS NULL`, tok)
+}
+
 // A Hello that still does not match the outdated binaries keeps the
 // "outdated" cause and the reaper's exit_requested_at path working: a
 // reconnect (luxd itself restarting, or a WebSocket blip) must not wipe

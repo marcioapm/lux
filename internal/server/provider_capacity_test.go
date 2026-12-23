@@ -40,6 +40,7 @@ func TestProviderHelloCapacitySplitsRunCost(t *testing.T) {
 	tenant := "t1"
 	tok.TenantID = &tenant
 	tok.PoolID = new("pool-t1-ec2-burst")
+	ownHosts(t, s, ctx, tok.ID)
 	hello := proto.Hello{Name: "capacity-host", ProviderID: "i-capacity-host", ProtocolVersion: proto.Version,
 		Capacity: proto.Capacity{CPUs: 8, Memory: 32 * gib}}
 	if _, err := s.registerHost(ctx, tok, hello); err != nil {
@@ -136,6 +137,7 @@ func TestProviderFirstHelloUsesOnlyPreRegistrationCache(t *testing.T) {
 					instance_type, market, launch_template) VALUES ($1, 't1', $1, 'pool-t1-ec2-burst', 'provisioning', 'i-' || $1::text,
 					now() - interval '1 hour', 'm7i.large', $2, '{"region":"us-east-1"}')`, tc.id, tc.market)
 			}
+			ownHosts(t, s, ctx, tok.ID)
 			execSQL(t, s, ctx, `UPDATE hosts SET registered_at = NULL WHERE id = $1`, tc.id)
 			fetched := time.Now().Add(-time.Minute)
 			if tc.id == "late" {

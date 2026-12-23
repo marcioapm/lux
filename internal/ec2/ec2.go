@@ -67,6 +67,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
 
+	"github.com/marcioapm/lux/internal/awsconfig"
 	"github.com/marcioapm/lux/internal/hostboot"
 	"github.com/marcioapm/lux/internal/server"
 )
@@ -178,7 +179,7 @@ func (p *Provider) SkipNoCapacityFor(d time.Duration) {
 }
 
 // client is region's cached client, built on first use. The build runs
-// without clientsMu (LoadDefaultConfig may reach IMDS or STS); when two
+// without clientsMu (awsconfig.Load may reach IMDS or STS); when two
 // callers build the same region, the first one published wins.
 func (p *Provider) client(ctx context.Context, region string) (*awsec2.Client, error) {
 	p.clientsMu.Lock()
@@ -191,7 +192,7 @@ func (p *Provider) client(ctx context.Context, region string) (*awsec2.Client, e
 	if region != "" {
 		opts = append(opts, config.WithRegion(region))
 	}
-	cfg, err := config.LoadDefaultConfig(ctx, opts...)
+	cfg, err := awsconfig.Load(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}
