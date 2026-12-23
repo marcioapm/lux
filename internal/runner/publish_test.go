@@ -105,7 +105,7 @@ func blobContent(t *testing.T, path string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	zr, err := zstd.NewReader(bytes.NewReader(b))
+	zr, err := zstd.NewReader(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
