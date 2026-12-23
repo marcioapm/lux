@@ -80,6 +80,11 @@ const (
 	MsgOutputEnd     = "output.end"
 	MsgRunEvent      = "run.event"
 	MsgHostEvicting  = "host.evicting"
+	// MsgSnapshotLive: a snapshot of a running placement's state volumes
+	// (SnapshotLive), taken while the workload ran (Assign.LiveSnapshotSec),
+	// its blobs on the host. Acked like snapshot.done (Ack.Refused: luxd
+	// will never ask for the blobs). It never ends the placement.
+	MsgSnapshotLive = "snapshot.live"
 	// MsgArtifactPublished: a file the workload published (lux-shim
 	// publish), its blob on the host. Acked; Ack.Refused means luxd will
 	// never ask for the blob.
@@ -431,6 +436,10 @@ type Heartbeat struct {
 type Assign struct {
 	CheckpointBytes int64             `json:"checkpointBytes,omitempty"`
 	CheckpointRefs  map[string]string `json:"checkpointRefs,omitempty"`
+	// LiveSnapshotSec: how often, in seconds, the runner snapshots the
+	// running placement's state volumes and uploads them (snapshot.live),
+	// and at most how often after an agent's turn ends; 0: never.
+	LiveSnapshotSec int64             `json:"liveSnapshotSec,omitempty"`
 	RunID           string            `json:"runId"`
 	TenantID        string            `json:"tenantId"`
 	Epoch           int               `json:"epoch"`
@@ -711,6 +720,15 @@ type SnapshotDone struct {
 	OutputSeq int64      `json:"outputSeq"`
 }
 
+// SnapshotLive is a running placement's live snapshot: its state volumes
+// exported with the workload paused, so one point in time. luxd makes it
+// the Run's snapshot once uploaded, while the placement runs and until its
+// exit snapshot is recorded. Refused (Ack.Refused) once the placement is
+// stopping: it could never become the Run's.
+type SnapshotLive struct {
+	Manifest Manifest `json:"manifest"`
+}
+
 type BlobInfo struct {
 	BlobID string `json:"blobId"`
 	Size   int64  `json:"size"`
@@ -830,6 +848,12 @@ const EvGitSync = "git.sync"
 // EvSyncDone ends a running Run's sync: {requestId, changed}. luxd
 // restarts the servers with afterSync when a checkout moved.
 const EvSyncDone = "sync.done"
+
+// RunEvSessionLost: the agent's session could not be resumed, so a new
+// one started with the original prompt and a note saying so ({sessionId,
+// reason}; the shim's lux.session.lost). luxd clears the Run's session
+// until the agent reports the new one.
+const RunEvSessionLost = "session.lost"
 
 // RunEvent is a runner-side lifecycle note (image built, volumes restored,
 // rebuild differed, DNS lookup…) stored with the Run's events.
@@ -971,10 +995,10 @@ type PushResult struct {
 
 // Ack is the data of an ack, when there is any.
 type Ack struct {
-	// Refused: luxd accepted a snapshot.done or artifact.published report
-	// but did not record it (it did not match its Run's records). Its blobs
-	// will not be asked for: the runner does not upload them and may delete
-	// them.
+	// Refused: luxd accepted a snapshot.done, snapshot.live or
+	// artifact.published report but did not record it (it did not match
+	// its Run's records). Its blobs will not be asked for: the runner does
+	// not upload them and may delete them.
 	Refused bool `json:"refused,omitempty"`
 	// NetworkVersion, on a heartbeat's ack only: the version of the host's
 	// NetworkClasses now. A runner holding another fetches them.
