@@ -40,8 +40,8 @@ func (p provider) Retrieve(ctx context.Context) (aws.Credentials, error) {
 	return creds, withoutOutput(err)
 }
 
-// withoutOutput replaces, not wraps, the SDK's errors that can quote the
-// answer they came from. Every other error stays in full.
+// withoutOutput replaces, not wraps, the SDK's errors that can quote
+// credentials from the answer they came from. Every other error stays in full.
 func withoutOutput(err error) error {
 	if pe := (*processcreds.ProviderError)(nil); errors.As(err, &pe) {
 		return errors.New("credential_process failed (its output is not shown)")

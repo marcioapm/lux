@@ -260,7 +260,7 @@ provisioned host went is recorded apart, in `launch`:
 | `requested` | luxd asked the provider; no answer recorded yet. |
 | `launched` | The provider started an instance (`finishedAt`: when it answered). The host may since have ended the usual ways; its `stateReason` says which (never registered, lost, gone at the provider, drained). |
 | `failed` | The provider refused (`error`: its message). No instance ever existed: the host is `terminated` operationally (its one-use token revoked, as before), but reports no `terminateRequested` or `terminated` time and has no uptime or host cost. The console shows it as "Launch failed", and `GET /v1/hosts?state=launch_failed` lists these (`state=terminated` then lists the others). |
-| `abandoned` | No answer was ever recorded (luxd stopped mid-launch) and the row was written off; an instance found later by its tags is an orphan and is terminated. |
+| `abandoned` | No answer was ever recorded (luxd stopped mid-launch, or could not record it), and the host never registered or was lost past its grace: the row was written off. An instance found later by its tags is an orphan and is terminated. |
 
 Hosts that registered themselves have no `launch`. Migration 040 filled in
 history only where it is unambiguous: a terminated provisioned host whose
