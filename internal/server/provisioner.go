@@ -274,9 +274,11 @@ type poolState struct {
 	terminate []hostRef
 	// Hosts the provider should still have (checked every ProviderCheckEvery).
 	existing []hostRef
-	// Hosts launched whose instance id is not recorded yet, by id.
-	launching map[string]bool
-	// Hosts whose launch never completed: written off.
+	// Hosts launched whose instance id is not recorded yet (registered or
+	// not): the template each was launched with, by host id.
+	launching map[string]json.RawMessage
+	// Hosts without an instance id that never registered in time, or are
+	// lost past their grace: written off.
 	abandoned []string
 }
 
@@ -587,12 +589,16 @@ func (s *Server) terminateRequested(ctx context.Context, hostID, reason string) 
 
 func (s *Server) reconcileWithProvider(ctx context.Context, prov Provider, pl poolRow, st *poolState) {
 	// Instances are listed with the template each was launched with (its
-	// region): the pool's current one, and any older ones its hosts carry.
+	// region): the pool's current one, and any older ones its hosts carry,
+	// those still without an instance id included.
 	templates := map[string]json.RawMessage{string(pl.Template): pl.Template}
 	rows := map[string]hostRef{} // provider id → live row
 	for _, h := range st.existing {
 		templates[string(h.Template)] = h.Template
 		rows[h.ProviderID] = h
+	}
+	for _, tmpl := range st.launching {
+		templates[string(tmpl)] = tmpl
 	}
 	tags := s.poolTags(pl)
 	listed := map[string]bool{}
@@ -610,12 +616,13 @@ func (s *Server) reconcileWithProvider(ctx context.Context, prov Provider, pl po
 			listed[pid] = true
 			gone := inst.State == "terminated" || inst.State == "shutting-down"
 			h, known := rows[pid]
+			_, launching := st.launching[inst.Tags[tagHost]]
 			switch {
 			case known && gone:
 				s.providerGone(ctx, h, st)
-			case !known && !gone && st.launching[inst.Tags[tagHost]]:
+			case !known && !gone && launching:
 				// A launch whose instance id is not recorded yet (in flight,
-				// or luxd stopped mid-launch): its row claims it.
+				// or recording it failed): its row claims it.
 				s.recordProviderID(ctx, pl.ID, inst.Tags[tagHost], pid)
 			case !known && !gone:
 				// No live row claims it: an orphan (a launch whose reply was
@@ -783,21 +790,26 @@ func (s *Server) poolState(ctx context.Context, tx pgx.Tx, pl poolRow, st *poolS
 			return err
 		}
 		switch {
-		case h.ProviderID == "" && launchLong:
-			// Launched, but its instance id was never recorded (luxd
-			// stopped mid-launch, and no instance carries its tag): the
-			// row goes; an instance found later is an orphan. Each in a
-			// transaction of its own (reconcilePool): this one must not
-			// lock a host after writing a pool event (infraevents.go).
+		case h.ProviderID == "" && launchLong && (state == "provisioning" || state == "lost" && lostLong):
+			// No instance id, and no runner: it never registered, or is lost
+			// past its grace (lost_at alone does not say so: a heartbeat
+			// that brings a host back leaves it set). A missing id alone
+			// proves nothing: the listings that would supply it may be
+			// failing while the host works. The row goes; an instance found
+			// later is an orphan. Each in a transaction of its own
+			// (reconcilePool): this one must not lock a host after writing
+			// a pool event (infraevents.go).
 			st.abandoned = append(st.abandoned, h.ID)
 			continue
 		case h.ProviderID == "":
 			// Being launched (perhaps by another luxd, or this one before
-			// it restarted): counted, so no one launches it twice.
+			// it restarted), or registered before its id was recorded:
+			// counted, so no one launches it twice. It cannot be terminated
+			// until a listing supplies the id.
 			if st.launching == nil {
-				st.launching = map[string]bool{}
+				st.launching = map[string]json.RawMessage{}
 			}
-			st.launching[h.ID] = true
+			st.launching[h.ID] = h.Template
 			st.provisioning++
 			st.total++
 			continue
@@ -842,9 +854,10 @@ func (s *Server) poolState(ctx context.Context, tx pgx.Tx, pl poolRow, st *poolS
 
 // launch asks the provider for one host. Its row exists first (state
 // provisioning, with a one-use host token), and the instance is tagged with
-// the row's id: a luxd that stops before recording the instance id still
-// finds the instance by tag (reconcileWithProvider) and ends it. up, if not
-// nil, is the scale-up this launch starts, recorded with it.
+// the row's id: if the instance id is not recorded here, a listing finds the
+// instance by tag (reconcileWithProvider) and records it, or ends the
+// instance if the row was written off. up, if not nil, is the scale-up this
+// launch starts, recorded with it.
 func (s *Server) launch(ctx context.Context, prov Provider, pl poolRow, up map[string]any) error {
 	hostID := ids.New(ids.Host)
 	name := launchName(pl.Name, hostID)
@@ -1126,7 +1139,7 @@ func (s *Server) markTerminated(ctx context.Context, hostID, reason string) {
 	s.hub.Disconnect(hostID)
 }
 
-// markAbandoned writes off a host whose launch never recorded an answer:
+// markAbandoned writes off a host whose instance id was never recorded:
 // terminated, as markTerminated, with launch outcome abandoned (its host
 // row is locked first, as terminateTx would, before any event).
 func (s *Server) markAbandoned(ctx context.Context, hostID string) {
