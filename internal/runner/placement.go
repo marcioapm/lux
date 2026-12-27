@@ -201,7 +201,7 @@ func (p *placement) finishing() bool {
 
 // markStale fences the placement off: it reports nothing more, and writes
 // nothing more under p.dir, which the Run's next placement here owns. The
-// fence itself is recorded once, before that placement starts.
+// fence itself is recorded once, unless the placement is done.
 func (p *placement) markStale() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -221,9 +221,10 @@ func (p *placement) markStale() {
 }
 
 // saveStateLocked persists the run state, unless the placement is fenced
-// off: then the Run's next placement here owns p.dir. p.mu must be held.
+// off or done: then the Run's next placement here owns p.dir. p.mu must be
+// held.
 func (p *placement) saveStateLocked() error {
-	if p.stale || p.state == nil {
+	if p.stale || p.phase == "done" || p.state == nil {
 		return nil
 	}
 	p.r.diskChanged()
@@ -864,6 +865,18 @@ func (p *placement) reportSnapshot(ctx, exportCtx context.Context, exit *exitRec
 	p.mu.Unlock()
 	if err != nil && exportCtx.Err() != nil {
 		p.logf("snapshot abandoned: the Run's next epoch was assigned here", "err", err)
+		// This export is never reported: gcLoop may collect the local copy.
+		// An earlier snapshot of the epoch still uploads: luxd may hold it,
+		// though the runner went down before it read the ack. If the epoch
+		// failed while making its volumes, this names an earlier epoch's
+		// instead: luxd answers 404 for blobs it does not know.
+		if id := p.state.VolumesSnapshot; id != "" {
+			p.r.markReported(id)
+		}
+		p.mu.Lock()
+		p.state.Phase = "reported"
+		_ = p.saveStateLocked()
+		p.mu.Unlock()
 		p.setPhase("done")
 		return false
 	}
