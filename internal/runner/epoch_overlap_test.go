@@ -323,7 +323,7 @@ func TestSnapshotObservationNackLeavesSuccessorStateAlone(t *testing.T) {
 	// The fixture's network command fails. Model the successor's durable
 	// started container after the real assign/handover has taken ownership.
 	p2.mu.Lock()
-	p2.state.Phase, p2.state.Container = "started", "ctr-2"
+	p2.phase, p2.state.Phase, p2.state.Container = "running", "started", "ctr-2"
 	p2.mu.Unlock()
 	if err := p2.saveState(); err != nil {
 		t.Fatal(err)
@@ -365,6 +365,65 @@ func TestSnapshotObservationNackLeavesSuccessorStateAlone(t *testing.T) {
 	f.r.mu.Unlock()
 	if recovered == nil || recovered.epoch != 2 || recovered.isStale() {
 		t.Fatalf("successor not recoverable by readopt: %+v", recovered)
+	}
+}
+
+// What ends after its epoch is done leaves the run state to the epoch that
+// runs now: a restarted runner re-adopts that one and takes its snapshot.
+// The ended epoch's acked snapshot still uploads.
+func TestEndedEpochLeavesTheNextEpochsRunStateAlone(t *testing.T) {
+	for name, late := range map[string]func(*testing.T, *finishFixture){
+		"a report answered stale": func(t *testing.T, f *finishFixture) {
+			f.holdReports(1)
+			f.sendEpoch1Report(t)
+			f.nackHeld()
+			// The kill follows the fence.
+			waitFor(t, "the stale answer fenced nothing", func() bool {
+				b, _ := os.ReadFile(f.bin + ".killed")
+				return string(b) == "ctr-1\n"
+			})
+		},
+		"a sync": func(t *testing.T, f *finishFixture) { f.p.setBases("app", "c0ffee", true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFinishFixture(t)
+			f.serveUploads(t)
+			f.release()
+			f.exitedAsSupervised(context.Background())
+			mustEnd(t, f.p, "epoch 1 never ended")
+			// Epoch 2 is held at its network's creation, which the fake
+			// podman cannot complete; its container is written for it.
+			writeFile(t, f.bin+".holdnet", "")
+			p2 := f.assignEpoch(t, 2)
+			f.waitFile(t, f.bin+".netcreating")
+			p2.mu.Lock()
+			p2.state.Phase, p2.state.Container = "started", "ctr-2"
+			err := p2.saveStateLocked()
+			p2.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			late(t, f)
+			f.wantRunState(t, 2, false)
+			f.wantUploaded(t)
+
+			writeFile(t, f.bin+".inspect.ctr-2", `[{"State":{"Status":"exited"}}]`)
+			f.r.mu.Lock()
+			f.r.placements = map[string]*placement{}
+			f.r.readopt(context.Background())
+			p := f.r.placements["run1"]
+			f.r.mu.Unlock()
+			if p == nil || p.epoch != 2 {
+				t.Fatalf("re-adopted %+v, want epoch 2", p)
+			}
+			mustEnd(t, p, "the re-adopted epoch 2 never ended")
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if !slices.ContainsFunc(f.reports, func(fr proto.Frame) bool { return fr.Type == proto.MsgSnapshotDone && fr.Epoch == 2 }) {
+				t.Error("the re-adopted epoch 2 reported no snapshot")
+			}
+		})
 	}
 }
 
@@ -469,6 +528,63 @@ func TestNextEpochAbandonsAnUnackedExport(t *testing.T) {
 		}
 	}
 	f.wantNoSnapshotRecord(t)
+}
+
+// The local copy of an epoch whose export was abandoned is collected after
+// the host TTL when the next epoch ends without taking over, whether or not
+// a stale answer to one of the first epoch's reports still comes.
+func TestAbandonedExportIsCollected(t *testing.T) {
+	for _, late := range []bool{true, false} {
+		t.Run(map[bool]string{true: "a report answered stale", false: "no late report"}[late], func(t *testing.T) {
+			f := newFinishFixture(t)
+			f.holdReports(1)
+			// Epoch 1 ends only once epoch 2 has, so that epoch 2 is stopped
+			// while it waits.
+			ended := make(chan struct{})
+			endEpoch1 := sync.OnceFunc(func() { close(ended) })
+			defer endEpoch1()
+			f.p.setPhase("exited")
+			go func() {
+				defer close(f.p.done)
+				f.p.finish(context.Background(), &exitRecord{Code: 0, Reason: "stopped"})
+				<-ended
+			}()
+			f.waitFile(t, f.bin+".exporting")
+			if late {
+				f.sendEpoch1Report(t)
+			}
+			p2 := f.assignEpoch(t, 2)
+			p2.requestStop(context.Background(), "stop")
+			mustEnd(t, p2, "epoch 2 kept waiting after its stop")
+			endEpoch1()
+			mustEnd(t, f.p, "epoch 1's export was not abandoned")
+			if late {
+				f.nackHeld()
+				// The kill follows the fence.
+				waitFor(t, "the stale answer fenced nothing", func() bool {
+					b, _ := os.ReadFile(f.bin + ".killed")
+					return string(b) == "ctr-1\n"
+				})
+			}
+			f.wantRunState(t, 1, false)
+			if f.epoch2Started() {
+				t.Fatalf("a stopped epoch 2 ran; podman:\n%s", f.podmanLog())
+			}
+
+			// Any TTL will do: nothing above runs beside gcLoop.
+			f.r.cfg.HostTTL = 20 * time.Millisecond
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go f.r.gcLoop(ctx)
+			waitFor(t, "the Run's directory was never collected", func() bool {
+				_, err := os.Stat(f.p.dir)
+				return os.IsNotExist(err)
+			})
+			if _, err := os.Stat(f.bin + ".ctr"); err == nil {
+				t.Errorf("epoch 1's container is still there; podman:\n%s", f.podmanLog())
+			}
+		})
+	}
 }
 
 // A snapshot.done already sent when the next epoch is assigned is not
