@@ -1437,6 +1437,11 @@ func (p *placement) requestStop(ctx context.Context, reason string) {
 		p.stopWhy = reason
 	}
 	phase := p.phase
+	if phase == "running" {
+		// Under the same lock as the check: finish may end the placement.
+		p.phase = "stopping"
+		p.r.diskChanged()
+	}
 	if reason == stopSpotReclaim {
 		// Persisted with the stop reason, before anything is signalled.
 		p.fixReclaimLocked()
@@ -1455,7 +1460,6 @@ func (p *placement) requestStop(ctx context.Context, reason string) {
 		// a running one is signalled now, and the container dies at the
 		// first notice's deadline whatever else happens.
 		if phase == "running" {
-			p.setPhase("stopping")
 			go p.report(ctx, proto.MsgStatus, proto.Status{State: "stopping"})
 		}
 		p.reclaim(ctx)
@@ -1463,7 +1467,6 @@ func (p *placement) requestStop(ctx context.Context, reason string) {
 	}
 	switch {
 	case phase == "running":
-		p.setPhase("stopping")
 		go p.report(ctx, proto.MsgStatus, proto.Status{State: "stopping"})
 		p.sendStop(ctx, reason)
 	case phase == "stopping" && reason == "preempt":
