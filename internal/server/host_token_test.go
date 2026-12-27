@@ -16,7 +16,10 @@ import (
 	"github.com/marcioapm/lux/internal/proto"
 )
 
-const otherToken = "the name is in use by a host registered with another token"
+const (
+	otherToken    = "the name is in use by a host registered with another token"
+	launchedToken = "the token is a launched host's and registers no other host"
+)
 
 // hostTokens is a server with host tokens, each its own id as its secret: two
 // of the platform's pool "default" (same1, same2), and t1's and t2's.
@@ -64,14 +67,14 @@ func hostRecord(t *testing.T, s *Server, id string) string {
 		FROM hosts h WHERE id = $1`, id)
 }
 
-// requireRefused: a hello with tok for the host whose id and name are id is
-// refused and changes nothing.
-func requireRefused(t *testing.T, s *Server, ctx context.Context, tok *hostToken, id string) {
+// requireRefused: a hello with tok under name is refused, saying why, and
+// changes nothing: not host id, and no host is added.
+func requireRefused(t *testing.T, s *Server, ctx context.Context, tok *hostToken, id, name, providerID, why string) {
 	t.Helper()
 	before := hostRecord(t, s, id)
-	w, err := s.registerHost(ctx, tok, proto.Hello{Name: id, ProtocolVersion: proto.Version})
-	if err == nil || !strings.Contains(err.Error(), otherToken) {
-		t.Errorf("token %s: host %q, %v; want refused", tok.ID, w.HostID, err)
+	w, err := s.registerHost(ctx, tok, proto.Hello{Name: name, ProviderID: providerID, ProtocolVersion: proto.Version})
+	if err == nil || !strings.Contains(err.Error(), why) {
+		t.Errorf("token %s, name %s: host %q, %v; want refused: %s", tok.ID, name, w.HostID, err, why)
 	}
 	if after := hostRecord(t, s, id); after != before {
 		t.Errorf("token %s's refused hello changed the host:\n%s\n%s", tok.ID, before, after)
@@ -185,7 +188,7 @@ func TestHostKeepsItsTokenInEveryState(t *testing.T) {
 	for _, id := range []string{"static", "launched"} {
 		for _, state := range []string{"provisioning", "ready", "draining", "lost"} {
 			execSQL(t, s, ctx, `UPDATE hosts SET state = $2 WHERE id = $1`, id, state)
-			requireRefused(t, s, ctx, toks["same2"], id)
+			requireRefused(t, s, ctx, toks["same2"], id, id, "", otherToken)
 		}
 		if got := registerAs(t, s, ctx, toks["same1"], id, ""); got != id {
 			t.Errorf("%s: its own token from lost: %s", id, got)
@@ -195,7 +198,36 @@ func TestHostKeepsItsTokenInEveryState(t *testing.T) {
 		}
 	}
 	// A host without a token is no token's.
-	requireRefused(t, s, ctx, toks["same1"], "none")
+	requireRefused(t, s, ctx, toks["same1"], "none", "none", "", otherToken)
+}
+
+// The token of a launched host registers that host only, whatever its state;
+// a token no launched host has registers several.
+func TestLaunchedHostsTokenRegistersNoOther(t *testing.T) {
+	s, ctx, toks := hostTokens(t)
+	execSQL(t, s, ctx, `INSERT INTO hosts (id, name, pool_id, state, token_id, provision_requested_at) VALUES
+		('l1', 'l1', 'default', 'provisioning', 'same1', now())`)
+	for _, state := range []string{"provisioning", "ready", "draining", "lost"} {
+		execSQL(t, s, ctx, `UPDATE hosts SET state = $1 WHERE id = 'l1'`, state)
+		requireRefused(t, s, ctx, toks["same1"], "l1", "other", "", launchedToken)
+		if got := registerAs(t, s, ctx, toks["same1"], "l1", ""); got != "l1" {
+			t.Errorf("%s: its own name registered %s", state, got)
+		}
+	}
+
+	// Terminated, its token is revoked; a hello authenticated just before
+	// that is refused too, under either name.
+	s.markTerminated(ctx, "l1", "test")
+	for _, name := range []string{"other", "l1"} {
+		requireRefused(t, s, ctx, toks["same1"], "l1", name, "", launchedToken)
+		if w := pollHello(s, "same1", proto.Hello{Name: name, ProtocolVersion: proto.Version}); w.Code != http.StatusUnauthorized {
+			t.Errorf("terminated, name %s: %d %s", name, w.Code, w.Body)
+		}
+	}
+
+	if a, b := registerAs(t, s, ctx, toks["same2"], "s1", ""), registerAs(t, s, ctx, toks["same2"], "s2", ""); a == b {
+		t.Errorf("two static hosts are both %s", a)
+	}
 }
 
 // A machine started again under a new name with a new token is a new host:
@@ -254,9 +286,7 @@ func TestLaunchedHostKeepsItsInstance(t *testing.T) {
 		t.Fatalf("its own token by provider id: %s", got)
 	}
 	// Registered now, it is found by name only.
-	if registerAs(t, s, ctx, toks["same1"], "third", "i-1") == "l1" {
-		t.Fatal("a third name found a ready host by provider id")
-	}
+	requireRefused(t, s, ctx, toks["same1"], "l1", "third", "i-1", launchedToken)
 
 	for _, c := range []struct{ host, name, said, want string }{
 		{"l1", "renamed", "i-said", "i-1"},

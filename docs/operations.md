@@ -862,7 +862,8 @@ the platform), luxd refuses a runner that says the name with another token
 until the host is `terminated`, which only hosts luxd launched ever are. A
 refused runner logs why, keeps its containers and keeps trying, but gives up
 its pending uploads for good. Hosts that share a token are not told apart,
-so give each host its own where that matters.
+so give each host its own where that matters. A launched host's token
+registers that host only.
 
 To give a static host a new token, start it under a new name:
 

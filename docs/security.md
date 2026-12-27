@@ -231,5 +231,6 @@ domain ([Operators](operators.md#previews)). What protects that:
   luxd and presigned URLs.
 - **Runners** authenticate with host tokens (`luxd admin
   create-host-token`), scoped to a tenant or the platform and a pool.
-  Which token a host's name belongs to, and how to give a host a new one:
-  [Operations](operations.md#hosts).
+  luxd gives each host it launches a token of its own, which registers that
+  host only. Which token a host's name belongs to, and how to give a host a
+  new one: [Operations](operations.md#hosts).
