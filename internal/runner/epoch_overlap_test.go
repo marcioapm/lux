@@ -773,6 +773,33 @@ func TestNextEpochStoppedWhileWaiting(t *testing.T) {
 	}
 }
 
+// A stop that comes once the placement is done leaves it done, and its run
+// state as it was.
+func TestStopOfAnEndedPlacementLeavesItDone(t *testing.T) {
+	for _, reason := range []string{"stop", "terminate", "preempt"} {
+		t.Run(reason, func(t *testing.T) {
+			f := newFinishFixture(t)
+			f.release()
+			f.exitedAsSupervised(context.Background())
+			mustEnd(t, f.p, "the placement never ended")
+			before, err := os.ReadFile(f.p.dir + "/state.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.p.requestStop(context.Background(), reason)
+			f.p.mu.Lock()
+			phase := f.p.phase
+			f.p.mu.Unlock()
+			if phase != "done" {
+				t.Errorf("phase %q after the stop, want done", phase)
+			}
+			if after, err := os.ReadFile(f.p.dir + "/state.json"); err != nil || string(after) != string(before) {
+				t.Errorf("the stop changed the run state: before %s; after %s (%v)", before, after, err)
+			}
+		})
+	}
+}
+
 // A third epoch assigned while the second waits for the first fences the
 // second off (it reports nothing) and waits for the first itself.
 func TestThirdEpochWaitsForTheFirst(t *testing.T) {
