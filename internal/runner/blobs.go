@@ -281,9 +281,10 @@ func allUploaded(rec *snapshotRecord) bool {
 
 // markReported records that luxd has a snapshot's report; and so an
 // earlier snapshot record of the same placement (same epoch: a restarted
-// runner finished it again), whose report went through before the runner
-// could mark it. Other placements' records, and published artifacts'
-// (reported on their own), are theirs alone.
+// runner finished it again), whose report may have gone through before the
+// runner could mark it: Unsure, its ack was never read. Other placements'
+// records, and published artifacts' (reported on their own), are theirs
+// alone.
 func (r *Runner) markReported(snapID string) {
 	var runID string
 	var epoch int
@@ -293,9 +294,20 @@ func (r *Runner) markReported(snapID string) {
 	})
 	for id, rec := range r.snapshotRecords() {
 		if id != snapID && !rec.Reported && rec.Published == nil && rec.Checkpoint == nil && rec.RunID == runID && rec.Epoch == epoch {
-			r.updateRecord(id, func(rec *snapshotRecord) { rec.Reported = true })
+			r.updateRecord(id, func(rec *snapshotRecord) { rec.Unsure, rec.Reported = true, true })
 		}
 	}
+}
+
+// markUnacked is markReported without luxd's ack: a record not reported yet
+// is Unsure, saved first so that no reader sees it reported without that.
+func (r *Runner) markUnacked(snapID string) {
+	r.updateRecord(snapID, func(rec *snapshotRecord) {
+		if !rec.Reported {
+			rec.Unsure = true
+		}
+	})
+	r.markReported(snapID)
 }
 
 // snapshotAcked follows luxd's ack of a snapshot's report: its blobs are

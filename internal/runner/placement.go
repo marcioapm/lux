@@ -863,20 +863,21 @@ func (p *placement) reportSnapshot(ctx, exportCtx context.Context, exit *exitRec
 	p.mu.Lock()
 	p.cancelExport = nil
 	p.mu.Unlock()
-	if err != nil && exportCtx.Err() != nil {
-		p.logf("snapshot abandoned: the Run's next epoch was assigned here", "err", err)
-		// Never reported, so gcLoop may collect the local copy. luxd may hold
-		// an earlier snapshot of the epoch, its ack lost in a runner restart:
-		// that one still uploads (404, and dropped, if luxd does not know it).
-		p.r.markReported(p.state.VolumesSnapshot)
-		p.mu.Lock()
-		p.state.Phase = "reported"
-		_ = p.saveStateLocked()
-		p.mu.Unlock()
-		p.setPhase("done")
-		return false
-	}
 	if err != nil {
+		// luxd may hold an earlier snapshot of the epoch, its ack lost in a
+		// runner restart: that one still uploads (404, and dropped, if luxd
+		// does not know it).
+		p.r.markUnacked(p.state.VolumesSnapshot)
+		if exportCtx.Err() != nil {
+			p.logf("snapshot abandoned: the Run's next epoch was assigned here", "err", err)
+			// Never reported, so gcLoop may collect the local copy.
+			p.mu.Lock()
+			p.state.Phase = "reported"
+			_ = p.saveStateLocked()
+			p.mu.Unlock()
+			p.setPhase("done")
+			return false
+		}
 		p.logf("snapshot failed", "err", err)
 		sd = &proto.SnapshotDone{Error: err.Error(), OutputSeq: exit.OutputSeq}
 	}
@@ -885,7 +886,12 @@ func (p *placement) reportSnapshot(ctx, exportCtx context.Context, exit *exitRec
 		if ack, err = p.reportAck(ctx, proto.MsgSnapshotDone, sd); err == nil {
 			break
 		}
-		if p.isStale() || ctx.Err() != nil {
+		if p.isStale() {
+			// Never reported again: what luxd may hold of the epoch uploads.
+			p.r.markUnacked(sd.Manifest.SnapshotID)
+			return false
+		}
+		if ctx.Err() != nil {
 			return false
 		}
 		time.Sleep(time.Second)

@@ -525,7 +525,8 @@ func (r *Runner) localCopies() []localCopy {
 // resumed (its policy exports nothing on its stop, spec.ExportsOnStop:
 // never, or transient stopped other than by a move; or terminated). A
 // transient Run stopped for a move is resumed from its export. Volumes
-// whose export failed hold the Run's only copy.
+// whose export failed hold the Run's only copy, as may those of a snapshot
+// luxd never acked (Unsure).
 func heldInS3(st *runState, records map[string]*snapshotRecord) bool {
 	for _, rec := range records {
 		if rec.RunID == st.RunID && (!rec.Reported || !allUploaded(rec)) {
@@ -554,7 +555,7 @@ func heldInS3(st *runState, records map[string]*snapshotRecord) bool {
 		return terminateStop(st.StopReason) || st.Spec != nil && !spec.ExportsOnStop(st.Spec.ResumePolicy, st.StopReason)
 	}
 	rec := records[st.VolumesSnapshot]
-	return rec != nil && rec.RunID == st.RunID
+	return rec != nil && rec.RunID == st.RunID && !rec.Unsure
 }
 
 // uploading: a snapshot record of runID has an upload pending.
