@@ -152,6 +152,76 @@ snapshot locally. It then uploads it to S3 in the background, straight from
 the host, with presigned URLs luxd signs for it. Runners never hold S3
 credentials.
 
+### Live snapshots
+
+An exit snapshot is only as safe as its upload. A host lost before that
+finishes (a spot instance reclaimed at two minutes' notice, with a large
+workspace still exporting) loses the whole placement's work. So a running
+placement also takes **live snapshots**:
+
+- The runner exports the state volumes while the container runs, every
+  `snapshots.live_every` (luxd's setting, default 15 minutes, less up to a
+  tenth so that Runs placed together do not export at once), and early
+  when an agent's turn ends (at most every third of that interval). An
+  agent that has done nothing since the last one takes none.
+- **The workload is paused for the export** (`podman pause`, the cgroup
+  freezer), so the snapshot is one point in time: a repository's refs and
+  objects, or a database and its write-ahead log, are as they were
+  together. It is resumed as soon as the volumes are read, however the
+  export ends (a failure, a stop, a panic); the blobs are flushed to disk
+  after that. The pause lasts as long as the read, which grows with the
+  state volumes: seconds for 1 GiB, about a minute for 5 GiB, a few
+  minutes for 20 GiB on a gp3 volume (`paused_ms` on
+  `snapshot.local.completed`). Meanwhile nothing in the container runs: a
+  server the Run serves does not answer, and **an agent mid-turn may lose
+  its model provider's response stream** if the pause outlasts the
+  provider's idle timeout, and retry or fail that request. An export still
+  running after 5 minutes is abandoned and the workload resumed; after two
+  in a row the placement takes no more. State volumes too large to read in
+  5 minutes (at 80 MiB/s) are not exported live at all: the Run is told
+  once (`lux.warning`) and keeps only its exit snapshots. If the pause
+  fails, that snapshot is skipped, never exported unpaused.
+- A container the runner could not resume is never left frozen: a stop
+  resumes it, or kills it if it still cannot (its exit snapshot keeps the
+  volumes). A runner that exits (a deploy) first ends an export under way
+  and resumes its container; one that restarts finds any container still
+  paused (a crash) and resumes it, or kills it.
+- One live export runs at a time on a host, and none while a command runs
+  in the container (a push, a diff, a sync): podman cannot exec into a
+  paused container. Such a command waits for an export under way, and so
+  does input for the agent (a message, an interrupt, the Run's servers);
+  a stop does not wait: it ends the export.
+- The snapshot is reported (`snapshot.live` event) and uploaded, then its
+  local files are deleted. Only one is on the host at a time; none is
+  taken before the runner has measured the state volumes, while the host
+  is short of disk (the export must leave the disk guard's low mark free),
+  or once the placement is stopping (its exit snapshot follows). A failed
+  one is retried after a minute, then after twice as long each time, up to
+  the interval.
+- Exit snapshots upload before live snapshots, of every Run on the host:
+  a live upload under way gives way as soon as an exit snapshot is
+  reported. Once a placement is stopping, its live snapshots not yet
+  uploaded are deleted: none of them can become the Run's any more.
+- Once uploaded, the newest live snapshot is the Run's snapshot, with the
+  agent session it held, while its placement runs (not once it is
+  stopping or lost, nor once the Run is resuming from a snapshot a person
+  chose) and until the placement's exit snapshot is recorded. A Run whose
+  host goes before then resumes from it: it loses the work since that
+  live snapshot, not everything since it was placed.
+- If the Run's exit snapshot was lost with its host before its upload
+  finished, a Run with `resumePolicy` `auto` falls back to the same
+  placement's newest uploaded live snapshot, if it is at most twice
+  `live_every` (at least an hour) older (a `snapshot.fallback` event names
+  both), rather than ending `lost`. It resumes that snapshot's session, or
+  none if it names none. Any other Run, or one with no such snapshot,
+  ends `lost` as before, for a person to choose what it restores.
+- By default only placements on spot hosts take them
+  (`snapshots.live_hosts = "spot"`; `"all"` for every host), and only Runs
+  resumed from their state (`resumePolicy` `auto` or `manual`; not
+  `restart`, `transient`, `never` or spot Runs). `lux snapshots` marks them
+  `live`. Each is a full copy of the state volumes in S3 until a newer one
+  supersedes it ([Which snapshots are kept](#which-snapshots-are-kept)).
+
 ### Which snapshots are kept
 
 Every snapshot is a full copy of the state volumes, so lux keeps only the
@@ -199,6 +269,12 @@ on every start, so it must be idempotent.
 - The adapter's **resume** path runs with the stored session id, when present.
   An agent reloads its conversation from its transcript on the restored volume.
   Without a session id, the files are restored but the agent starts fresh with its initial prompt.
+- If the restored volumes do not hold the session's transcript (restored
+  from an older snapshot than the session, or from none), Claude Code
+  starts a new session rather than failing: it is told its previous
+  session was interrupted, to inspect the repositories' git status, log and
+  branch, then to carry on with the original prompt. A `session.lost`
+  event says so, and the Run's session becomes the new one.
 - A resume must supply the Run's **secrets** again, because lux never stores
   secret values. This also means a resume can rotate credentials, add
   secrets and remove them ([Secrets](#secrets)).
@@ -430,7 +506,8 @@ If a host dies unannounced, the output of its live placement is lost along
 with its state. Everything before that placement is safe.
 
 Besides the agent's own messages, an agent Run's structured events include
-lux's: its session (`lux.session`), activity (`lux.activity`), each
+lux's: its session (`lux.session`, and `lux.session.lost` when a resumed
+one could not be restored), activity (`lux.activity`), each
 input's phases (`lux.input`, `lux.input.consumed`, `lux.input.failed`),
 warnings (`lux.warning`) and each compaction of the agent's context with
 its summary (`lux.compacted`); see [Adapters](adapters.md#compactions), and

@@ -563,6 +563,18 @@ func (s *Server) pickHost(ctx context.Context, tx pgx.Tx, r pendingRun, hosts []
 // its pool has one.
 func (s *Server) noHost(ctx context.Context, tx pgx.Tx, r pendingRun, wait string) error {
 	if wait == "snapshot unavailable" {
+		// Its host went before the upload finished (a spot reclaim whose
+		// exit snapshot could not upload in the notice, say): the same
+		// placement's newest uploaded live snapshot is the next best
+		// restore point. The Run is placed from it on a later pass.
+		// Only for auto: manual and transient Runs end lost as before, for
+		// a person to decide what they restore.
+		if p := r.Spec.ResumePolicy; p == "" || p == spec.ResumeAuto {
+			to, err := fallBackToUploaded(ctx, tx, r.TenantID, r.ID, r.Epoch, fallbackAge(s.cfg.LiveSnapshotEvery), snapshotLostReason)
+			if err != nil || to != "" {
+				return err
+			}
+		}
 		_, err := s.endRun(ctx, tx, runEnd{tenantID: r.TenantID, runID: r.ID, epoch: r.Epoch,
 			policy: r.Spec.ResumePolicy, state: StateLost, reason: snapshotUnavailableReason})
 		return err
@@ -603,6 +615,23 @@ func (s *Server) assign(ctx context.Context, tx pgx.Tx, r pendingRun, h *candida
 			return err
 		}
 		snap = m
+		// A live snapshot holds the session it names, as of its export:
+		// one the agent reported after it is not in the restored state.
+		// Unless that session was found lost since (session.lost): its
+		// transcript is not in the snapshot either, and resuming it again
+		// would only repeat the recovery.
+		var live, lost bool
+		if err := tx.QueryRow(ctx, `SELECT s.live, EXISTS (SELECT 1 FROM run_events e
+				WHERE e.run_id = s.run_id AND e.type = $2 AND e.data->>'sessionId' = s.manifest->>'sessionId' AND e.created_at > s.created_at)
+			FROM snapshots s WHERE s.id = $1`, *r.SnapshotID, proto.RunEvSessionLost).Scan(&live, &lost); err != nil {
+			return err
+		}
+		if live && !lost && m.SessionID != "" && m.SessionID != r.SessionID {
+			r.SessionID = m.SessionID
+			if _, err := tx.Exec(ctx, `UPDATE runs SET session_id = $2 WHERE id = $1`, r.ID, r.SessionID); err != nil {
+				return err
+			}
+		}
 	}
 	epoch := r.Epoch + 1
 	placementID := ids.New(ids.Placement)
@@ -650,6 +679,7 @@ func (s *Server) assign(ctx context.Context, tx pgx.Tx, r pendingRun, h *candida
 	if a.CheckpointBytes <= 0 {
 		a.CheckpointBytes = proto.DefaultCheckpointBytes
 	}
+	a.LiveSnapshotSec = s.liveSnapshotSec(r, h)
 	if r.Registry {
 		a.Registry = &proto.AssignRegistry{Host: s.cfg.Registry.IntegrationHost, Region: s.cfg.Registry.Region}
 	}
@@ -722,6 +752,10 @@ const foreignSnapshotReason = "its snapshot does not match this Run's blob recor
 // snapshotUnavailableReason: why a Run whose snapshot no host or blob store
 // holds any more is lost.
 const snapshotUnavailableReason = "its snapshot is no longer available"
+
+// snapshotLostReason: why a queued Run fell back to an older snapshot
+// (snapshot.fallback).
+const snapshotLostReason = "its snapshot was lost with its host before its upload finished"
 
 // secretsLostReason (secretsLostNeverReason for a never or transient Run,
 // which cannot be resumed by request) is the state_reason of a queued Run
