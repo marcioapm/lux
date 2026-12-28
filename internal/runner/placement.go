@@ -488,6 +488,12 @@ func (p *placement) reportStartEnd(ctx context.Context, state, msg string) {
 		}
 		time.Sleep(time.Second)
 	}
+	p.mu.Lock()
+	if p.state != nil { // nil from failBeforeStart: p.dir is not its own
+		p.state.Phase = "reported"
+		_ = p.saveStateLocked()
+	}
+	p.mu.Unlock()
 	p.setPhase("done")
 }
 
@@ -978,6 +984,7 @@ func (p *placement) finishWithoutContainer(ctx context.Context, state, msg strin
 	p.mu.Lock()
 	p.state.Exit = &exitRecord{Code: code, Reason: reason, Message: msg, Failed: state == "failed"}
 	p.state.Phase = "exited"
+	p.state.LastExitAt = time.Now().UnixMilli()
 	p.state.ReleasePending = p.spot()
 	p.mu.Unlock()
 	_ = p.saveState()

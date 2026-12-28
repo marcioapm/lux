@@ -705,6 +705,35 @@ func TestFailedReexportKeepsTheFirstSnapshot(t *testing.T) {
 	}
 }
 
+// An epoch whose start failed is collected after the host TTL. The volumes
+// it holds are the previous epoch's, whose snapshot, acked but not uploaded
+// yet, stays until it is.
+func TestFailedStartIsCollected(t *testing.T) {
+	f := newFinishFixture(t)
+	f.serveUploads(t)
+	f.release()
+	f.exitedAsSupervised(context.Background())
+	mustEnd(t, f.p, "epoch 1 never ended")
+	before, err := readRunState(f.p.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := f.r.snapshotRecords()[before.VolumesSnapshot]
+	if rec == nil || !rec.Reported || len(rec.Uploads) == 0 || allUploaded(rec) {
+		t.Fatalf("snapshot record %+v, want it reported and not uploaded", rec)
+	}
+	// The fixture's network command fails, and with it epoch 2's start.
+	mustEnd(t, f.assignEpoch(t, 2), "epoch 2 never ended")
+	if got := f.lastStatus(2); got == nil || got.State != "failed" || got.Reason != "start-failed" {
+		t.Fatalf("epoch 2's last status %+v, want failed, start-failed", got)
+	}
+	if st, err := readRunState(f.p.dir); err != nil || st.Epoch != 2 || st.VolumesSnapshot != before.VolumesSnapshot {
+		t.Fatalf("run state %+v (%v), want epoch 2's with the volumes of %s", st, err, before.VolumesSnapshot)
+	}
+	f.waitCollected(t)
+	f.wantUploadedOnceCollected(t, rec)
+}
+
 // A discard that comes while the Run's placement here is finishing keeps
 // it: the next epoch here waits for it, and without one its local copy goes
 // after the host TTL. Its snapshot, which luxd has, uploads either way.
