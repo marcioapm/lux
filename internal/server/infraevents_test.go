@@ -787,7 +787,8 @@ func TestStaticHostFirstRegistrationIsReady(t *testing.T) {
 	s := testServer(t)
 	ctx := context.Background()
 	infraFixture(t, s, ctx)
-	w, err := s.registerHost(ctx, &hostToken{ID: "tok1", TenantID: new("t1"), PoolID: new("pool1")},
+	execSQL(t, s, ctx, `INSERT INTO host_tokens (id, tenant_id, pool_id, token_hash) VALUES ('tok2', 't1', 'pool1', 'hash2')`)
+	w, err := s.registerHost(ctx, &hostToken{ID: "tok2", TenantID: new("t1"), PoolID: new("pool1")},
 		proto.Hello{Name: "static-1", ProtocolVersion: proto.Version, Arch: "arm64"})
 	if err != nil {
 		t.Fatal(err)

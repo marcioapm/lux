@@ -106,6 +106,16 @@ func (s *Server) registerHost(ctx context.Context, tok *hostToken, h proto.Hello
 				}
 			}
 			if hostID == "" {
+				// Terminated hosts count: the token may have been revoked
+				// after this hello was authenticated.
+				var launched bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM hosts WHERE token_id = $1 AND provision_requested_at IS NOT NULL)`,
+					tok.ID).Scan(&launched); err != nil {
+					return err
+				}
+				if launched {
+					return fmt.Errorf("the token is a launched host's and registers no other host: %+q", h.Name)
+				}
 				created = true
 				hostID = ids.New(ids.Host)
 				if tok.TenantID != nil {
