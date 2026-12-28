@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -349,8 +350,8 @@ func TestSnapshotObservationNackLeavesSuccessorStateAlone(t *testing.T) {
 	if err != nil || string(after) != string(before) {
 		t.Fatalf("delayed telemetry NACK changed successor state: before %s; after %s; err %v", before, after, err)
 	}
-	if f.p.isStale() || f.r.staleEpoch("run1") == 1 {
-		t.Error("telemetry NACK fenced epoch 1 or blocked its pending blobs")
+	if f.p.isStale() {
+		t.Error("telemetry NACK fenced epoch 1")
 	}
 	if killed, _ := os.ReadFile(f.bin + ".killed"); len(killed) != 0 {
 		t.Errorf("telemetry NACK killed a container: %s", killed)
@@ -486,8 +487,8 @@ func TestAckedSnapshotUploadsAcrossTheHandover(t *testing.T) {
 			} else {
 				f.waitLease(t, 2, "starting")
 			}
-			if f.r.staleEpoch("run1") == 1 {
-				t.Error("epoch 1's acked snapshot is skipped by the uploader")
+			if f.p.isStale() {
+				t.Error("the assignment fenced the finishing epoch 1")
 			}
 			f.wantUploaded(t)
 			if !stop {
@@ -599,6 +600,69 @@ func TestAbandonedExportIsCollected(t *testing.T) {
 	}
 }
 
+// restartUnacked has epoch 1 finish and its runner restart once luxd has its
+// snapshot, the ack lost or (acked) read just before. It returns that
+// snapshot's record; f.p is then the restarted runner's placement, as
+// readopt makes it, and its export blocks again.
+func (f *finishFixture) restartUnacked(t *testing.T, acked bool) *snapshotRecord {
+	t.Helper()
+	f.holdReports(1)
+	f.release()
+	ctx, crash := context.WithCancel(context.Background())
+	defer crash()
+	f.exitedAsSupervised(ctx)
+	f.waitHeld(t)
+	crash()
+	mustEnd(t, f.p, "the first runner's finish never ended")
+	f.takeHeld(true)
+	st, err := readRunState(f.p.dir)
+	if err != nil || st.Phase != "exited" {
+		t.Fatalf("run state %+v (%v), want exited", st, err)
+	}
+	if acked {
+		f.r.snapshotAcked(st.VolumesSnapshot, proto.Ack{})
+	}
+	rec := f.r.snapshotRecords()[st.VolumesSnapshot]
+	if rec == nil || rec.Reported != acked || len(rec.Uploads) == 0 {
+		t.Fatalf("snapshot record %+v, want blobs to upload, reported %v", rec, acked)
+	}
+	for _, file := range []string{".release", ".exporting"} {
+		if err := os.Remove(f.bin + file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.p = &placement{r: f.r, runID: "run1", tenantID: "t1", epoch: 1, dir: f.p.dir, state: st,
+		assign: &proto.Assign{}, done: make(chan struct{})}
+	f.r.mu.Lock()
+	f.r.placements["run1"] = f.p
+	f.r.mu.Unlock()
+	return rec
+}
+
+// wantUploadedOnceCollected waits for the Run's local copy to be collected,
+// and requires rec's blobs to be here until an upload pass, and then
+// uploaded and deleted.
+func (f *finishFixture) wantUploadedOnceCollected(t *testing.T, rec *snapshotRecord) {
+	t.Helper()
+	f.waitCollected(t)
+	for _, up := range rec.Uploads {
+		if _, err := os.Stat(up.Path); err != nil {
+			t.Errorf("blob %s was deleted before its upload: %v", up.BlobID, err)
+		}
+	}
+	f.r.uploads.pass(context.Background())
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, up := range rec.Uploads {
+		if !slices.Contains(f.uploaded, up.BlobID) {
+			t.Errorf("blob %s was not uploaded; uploaded %v", up.BlobID, f.uploaded)
+		}
+		if _, err := os.Stat(up.Path); !os.IsNotExist(err) {
+			t.Errorf("blob %s is still here after its upload (%v)", up.BlobID, err)
+		}
+	}
+}
+
 // An export abandoned after a runner restart can be a second one: luxd has
 // the epoch's first snapshot, its ack read or not. That one's blobs are
 // deleted only once uploaded, though the Run's directory goes before.
@@ -607,57 +671,314 @@ func TestAbandonedReexportKeepsTheFirstSnapshot(t *testing.T) {
 		t.Run(map[bool]string{false: "ack lost", true: "ack read"}[acked], func(t *testing.T) {
 			f := newFinishFixture(t)
 			f.serveUploads(t)
-			f.holdReports(1)
-			f.release()
-			ctx, crash := context.WithCancel(context.Background())
-			defer crash()
-			f.exitedAsSupervised(ctx)
-			f.waitHeld(t)
-			crash()
-			mustEnd(t, f.p, "the first runner's finish never ended")
-			f.takeHeld(true)
-			st, err := readRunState(f.p.dir)
-			if err != nil || st.Phase != "exited" {
-				t.Fatalf("run state %+v (%v), want exited", st, err)
-			}
-			if acked {
-				f.r.snapshotAcked(st.VolumesSnapshot, proto.Ack{})
-			}
-			rec := f.r.snapshotRecords()[st.VolumesSnapshot]
-			if rec == nil || rec.Reported != acked || len(rec.Uploads) == 0 {
-				t.Fatalf("snapshot record %+v, want blobs to upload, reported %v", rec, acked)
-			}
-
-			// The restarted runner's placement, as readopt makes it; its
-			// export blocks again.
-			for _, file := range []string{".release", ".exporting"} {
-				if err := os.Remove(f.bin + file); err != nil {
-					t.Fatal(err)
-				}
-			}
-			f.p = &placement{r: f.r, runID: "run1", tenantID: "t1", epoch: 1, dir: f.p.dir, state: st,
-				assign: &proto.Assign{}, done: make(chan struct{})}
-			f.r.mu.Lock()
-			f.r.placements["run1"] = f.p
-			f.r.mu.Unlock()
+			rec := f.restartUnacked(t, acked)
 			f.abandonExport(t)
+			f.wantUploadedOnceCollected(t, rec)
+		})
+	}
+}
 
-			f.waitCollected(t)
-			for _, up := range rec.Uploads {
-				if _, err := os.Stat(up.Path); err != nil {
-					t.Errorf("blob %s was deleted before its upload: %v", up.BlobID, err)
-				}
+// A second export that fails, or whose epoch is fenced off meanwhile, leaves
+// the epoch's first snapshot, which luxd has, to upload.
+func TestFailedReexportKeepsTheFirstSnapshot(t *testing.T) {
+	for _, fenced := range []bool{false, true} {
+		t.Run(map[bool]string{false: "the export fails", true: "fenced while it exports"}[fenced], func(t *testing.T) {
+			f := newFinishFixture(t)
+			f.serveUploads(t)
+			rec := f.restartUnacked(t, false)
+			if fenced {
+				f.holdReports(1)
+				f.exitedAsSupervised(context.Background())
+				f.waitFile(t, f.bin+".exporting")
+				f.sendEpoch1Report(t)
+				f.nackHeld()
+				waitFor(t, "the stale answer fenced nothing", f.p.isStale)
+				f.release()
+			} else {
+				writeFile(t, f.bin+".failexport", "")
+				f.exitedAsSupervised(context.Background())
+			}
+			mustEnd(t, f.p, "the second finish never ended")
+			f.wantRunState(t, 1, fenced)
+			f.wantUploadedOnceCollected(t, rec)
+		})
+	}
+}
+
+// Once a second export failed or was abandoned, a 404 for the blobs of the
+// epoch's first snapshot is no sign that S3 held them unless luxd acked it:
+// the disk guard keeps the volumes, and the host TTL collects them.
+func TestFailedReexportIsNotReclaimable(t *testing.T) {
+	for _, c := range []struct {
+		name             string
+		abandoned, acked bool
+	}{
+		{"failed, ack lost", false, false}, {"failed, ack read", false, true},
+		{"abandoned, ack lost", true, false}, {"abandoned, ack read", true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFinishFixture(t)
+			srv := httptest.NewServer(http.NotFoundHandler())
+			t.Cleanup(srv.Close)
+			f.r.api = newAPI(srv.URL, "token", "h1")
+			rec := f.restartUnacked(t, c.acked)
+			if c.abandoned {
+				f.abandonExport(t)
+			} else {
+				writeFile(t, f.bin+".failexport", "")
+				f.exitedAsSupervised(context.Background())
+				mustEnd(t, f.p, "the second finish never ended")
 			}
 			f.r.uploads.pass(context.Background())
-			f.mu.Lock()
-			defer f.mu.Unlock()
+			for id, rec := range f.r.snapshotRecords() {
+				if !rec.Reported || !allUploaded(rec) {
+					t.Fatalf("snapshot %s's record %+v, want it reported and its uploads done", id, rec)
+				}
+			}
+			if got := f.r.localCopies(); len(got) != 1 || got[0].reclaimable != c.acked {
+				t.Errorf("copies %+v, want run1 reclaimable %v", got, c.acked)
+			}
+			if got := f.r.localSnapshots(); len(got) != 1 || got[0].RunID != "run1" {
+				t.Errorf("heartbeats list %+v, want run1's copy", got)
+			}
+			f.waitCollected(t)
 			for _, up := range rec.Uploads {
-				if !slices.Contains(f.uploaded, up.BlobID) {
-					t.Errorf("blob %s was not uploaded; uploaded %v", up.BlobID, f.uploaded)
-				}
 				if _, err := os.Stat(up.Path); !os.IsNotExist(err) {
-					t.Errorf("blob %s is still here after its upload (%v)", up.BlobID, err)
+					t.Errorf("blob %s was not collected (%v)", up.BlobID, err)
 				}
+			}
+		})
+	}
+}
+
+// Nor is a 404 such a sign for a snapshot whose epoch was fenced off during
+// its report, or during a second export, which its run state then never
+// names. The next epoch here inherits the volumes if its start fails: the
+// disk guard keeps them.
+func TestFencedReportIsNotReclaimable(t *testing.T) {
+	for _, second := range []bool{false, true} {
+		t.Run(map[bool]string{false: "during its report", true: "during a second export"}[second], func(t *testing.T) {
+			f := newFinishFixture(t)
+			srv := httptest.NewServer(http.NotFoundHandler())
+			t.Cleanup(srv.Close)
+			f.r.api = newAPI(srv.URL, "token", "h1")
+			if second {
+				f.restartUnacked(t, false)
+				f.holdReports(1)
+				f.exitedAsSupervised(context.Background())
+				f.waitFile(t, f.bin+".exporting")
+				f.sendEpoch1Report(t)
+				f.nackHeld()
+				waitFor(t, "the stale answer fenced nothing", f.p.isStale)
+				f.release()
+			} else {
+				f.holdReports(1)
+				f.release()
+				f.exitedAsSupervised(context.Background())
+				f.waitHeld(t)
+				f.nackHeld()
+			}
+			mustEnd(t, f.p, "the fenced epoch 1 never ended")
+			// The fixture's network command fails, and with it epoch 2's start.
+			mustEnd(t, f.assignEpoch(t, 2), "epoch 2 never ended")
+			f.r.uploads.pass(context.Background())
+			st, err := readRunState(f.p.dir)
+			if err != nil || st.Epoch != 2 {
+				t.Fatalf("run state %+v (%v), want epoch 2's", st, err)
+			}
+			recs := f.r.snapshotRecords()
+			if rec := recs[st.VolumesSnapshot]; rec == nil || rec.Epoch != 1 || !rec.Reported || !allUploaded(rec) {
+				t.Fatalf("the record of epoch 2's volumes %+v, want epoch 1's, reported and its uploads done", rec)
+			}
+			if heldInS3(st, recs) {
+				t.Error("the volumes of a snapshot luxd never acked are reclaimable")
+			}
+		})
+	}
+}
+
+// An epoch whose start failed is collected after the host TTL. The volumes
+// it holds are the previous epoch's, whose snapshot, acked but not uploaded
+// yet, stays until it is. Until luxd has the failure's report, the epoch is
+// saved as exited: a restarted runner reports its end again.
+func TestFailedStartIsCollected(t *testing.T) {
+	f := newFinishFixture(t)
+	f.serveUploads(t)
+	f.release()
+	f.exitedAsSupervised(context.Background())
+	mustEnd(t, f.p, "epoch 1 never ended")
+	before, err := readRunState(f.p.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := f.r.snapshotRecords()[before.VolumesSnapshot]
+	if rec == nil || !rec.Reported || len(rec.Uploads) == 0 || allUploaded(rec) {
+		t.Fatalf("snapshot record %+v, want it reported and not uploaded", rec)
+	}
+	// The fixture's network command fails, and with it epoch 2's start.
+	f.holdReports(2)
+	p2 := f.assignEpoch(t, 2)
+	waitFor(t, "epoch 2 never reported its failure", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return slices.ContainsFunc(f.held, func(fr proto.Frame) bool {
+			var st proto.Status
+			return fr.Type == proto.MsgStatus && json.Unmarshal(fr.Data, &st) == nil && st.State == "failed"
+		})
+	})
+	if st, err := readRunState(f.p.dir); err != nil || st.Epoch != 2 || st.Phase != "exited" {
+		t.Errorf("run state %+v (%v) before luxd has the failure, want epoch 2 exited", st, err)
+	}
+	f.ackHeld()
+	mustEnd(t, p2, "epoch 2 never ended")
+	if got := f.lastStatus(2); got == nil || got.State != "failed" || got.Reason != "start-failed" {
+		t.Fatalf("epoch 2's last status %+v, want failed, start-failed", got)
+	}
+	if st, err := readRunState(f.p.dir); err != nil || st.Epoch != 2 || st.VolumesSnapshot != before.VolumesSnapshot {
+		t.Fatalf("run state %+v (%v), want epoch 2's with the volumes of %s", st, err, before.VolumesSnapshot)
+	}
+	f.wantUploadedOnceCollected(t, rec)
+}
+
+// A discard that comes while the Run's placement here is finishing keeps
+// it: the next epoch here waits for it, and without one its local copy goes
+// after the host TTL. Its snapshot, which luxd has, uploads either way.
+func TestDiscardKeepsAFinishingPlacement(t *testing.T) {
+	for _, next := range []bool{true, false} {
+		t.Run(map[bool]string{true: "next epoch here", false: "no next epoch"}[next], func(t *testing.T) {
+			f := newFinishFixture(t)
+			f.serveUploads(t)
+			f.holdReports(1)
+			f.release()
+			f.exitedAsSupervised(context.Background())
+			f.waitHeld(t)
+			f.r.discard(context.Background(), "run1", 2)
+			if f.r.placement("run1", 1) != f.p {
+				t.Fatal("the finishing epoch 1 was dropped")
+			}
+			f.wantRunState(t, 1, false)
+
+			writeFile(t, f.bin+".holdrm", "")
+			f.ackHeld()
+			f.waitFile(t, f.bin+".removing")
+			if next {
+				p3 := f.assignEpoch(t, 3)
+				f.releaseRemove()
+				mustEnd(t, p3, "epoch 3 never ended")
+				f.wantStartedAfterRemoval(t, 3)
+				f.wantRunState(t, 3, false)
+				f.wantUploaded(t)
+				return
+			}
+			f.releaseRemove()
+			mustEnd(t, f.p, "epoch 1 never ended")
+			recs := f.r.snapshotRecords()
+			if len(recs) != 1 {
+				t.Fatalf("snapshot records %v, want epoch 1's", recs)
+			}
+			for _, rec := range recs {
+				f.wantUploadedOnceCollected(t, rec)
+			}
+		})
+	}
+}
+
+// A discard drops a placement whose phase is that of a finishing one, with
+// its local copy, if gcLoop might never collect that: one fenced off, one
+// whose exit time is not recorded yet (its container exited while the runner
+// was down), or one that never took over the Run here.
+func TestDiscardDropsWhatMayNeverBeCollected(t *testing.T) {
+	for name, setup := range map[string]func(*testing.T, *finishFixture) *placement{
+		"fenced while it starts": func(t *testing.T, f *finishFixture) *placement {
+			f.r.mu.Lock()
+			f.r.placements = map[string]*placement{}
+			f.r.mu.Unlock()
+			writeFile(t, f.bin+".holdnet", "")
+			p := f.assignEpoch(t, 2)
+			f.waitFile(t, f.bin+".netcreating")
+			p.markStale()
+			mustEnd(t, p, "the fenced placement never ended")
+			f.wantRunState(t, 2, true)
+			return p
+		},
+		"fenced before its end is saved": func(t *testing.T, f *finishFixture) *placement {
+			f.holdReports(1)
+			f.release()
+			f.exitedAsSupervised(context.Background())
+			f.waitHeld(t)
+			f.nackHeld()
+			mustEnd(t, f.p, "the fenced placement never ended")
+			f.wantRunState(t, 1, true)
+			return f.p
+		},
+		"re-adopted, its exit not recorded": func(t *testing.T, f *finishFixture) *placement {
+			if err := writeRunState(f.p.dir, f.p.state); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, f.bin+".inspect.ctr-1", `[{"State":{"Status":"exited"}}]`)
+			// Its last event's report, held, keeps it from finish.
+			writeFile(t, filepath.Join(filepath.Dir(f.bin), "rt", proto.OutputFile(1)),
+				`{"seq":1,"t":1,"ch":"event","event":{"type":"lux.session","data":{"sessionId":"s"}}}`+"\n")
+			f.r.mu.Lock()
+			f.r.placements = map[string]*placement{}
+			f.r.mu.Unlock()
+			f.holdReports(1)
+			f.r.readopt(context.Background())
+			p := f.r.placement("run1", 1)
+			f.waitHeld(t)
+			// supervise's last save before finish.
+			waitFor(t, "the container's exit was never noticed", func() bool { return p.times()["exited"] != 0 })
+			return p
+		},
+		"never took over": func(t *testing.T, f *finishFixture) *placement {
+			f.p.setPhase("running")
+			f.r.handover = 50 * time.Millisecond
+			f.holdReports(2)
+			p := f.assignEpoch(t, 2)
+			f.waitHeld(t)
+			return p
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFinishFixture(t)
+			p := setup(t, f)
+			if !p.finishing() {
+				t.Fatal("the placement is not in the phase of a finishing one")
+			}
+			f.r.discard(context.Background(), "run1", p.epoch+1)
+			if f.r.placement("run1", 0) != nil {
+				t.Error("the placement was kept")
+			}
+			for _, path := range []string{p.dir, f.bin + ".ctr"} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Errorf("%s was kept (%v)", path, err)
+				}
+			}
+		})
+	}
+}
+
+// A discard is of the epochs before the one it names: the Run's placement
+// here is kept from that epoch on, and dropped with its local copy if it is
+// older, whether it has ended or still runs.
+func TestDiscardIsOfOlderEpochsOnly(t *testing.T) {
+	for _, phase := range []string{"running", "done"} {
+		t.Run(phase, func(t *testing.T) {
+			f := newFinishFixture(t)
+			if phase == "done" {
+				f.p.state.LastExitAt = time.Now().UnixMilli()
+			}
+			f.p.setPhase(phase)
+			f.r.discard(context.Background(), "run1", 1)
+			if f.r.placement("run1", 1) != f.p {
+				t.Fatal("epoch 1 was dropped by a discard of the epochs before it")
+			}
+			f.r.discard(context.Background(), "run1", 2)
+			if f.r.placement("run1", 0) != nil {
+				t.Error("the older epoch 1 was kept")
+			}
+			if _, err := os.Stat(f.p.dir); !os.IsNotExist(err) {
+				t.Errorf("the older epoch 1's directory was kept (%v)", err)
 			}
 		})
 	}

@@ -181,10 +181,6 @@ func (u *uploader) loop(ctx context.Context) {
 }
 
 func (u *uploader) pass(ctx context.Context) {
-	// A Run's state.json is read once per pass, and only for records with
-	// something to upload: a Run keeps up to maxPublished records besides
-	// its snapshots', long after their uploads finished.
-	staleEpochs := map[string]int{}
 	records := u.r.snapshotRecords()
 	for _, snapID := range uploadOrder(records) {
 		rec := records[snapID]
@@ -192,7 +188,9 @@ func (u *uploader) pass(ctx context.Context) {
 		// not know the blobs (and answers 404). A record that will never be
 		// reported (its placement was fenced off, or a later placement of
 		// the Run on this host replaced it) has nothing to upload: its
-		// files go once its Run's local copy is discarded.
+		// files go once its Run's local copy is discarded. A reported one
+		// uploads even if its epoch was fenced off since: luxd takes an
+		// older epoch's blobs from their host.
 		if !rec.Reported {
 			if rec.Discard && u.r.unreportable(rec) {
 				removeSnapshotFiles(u.r, snapID, rec)
@@ -200,14 +198,6 @@ func (u *uploader) pass(ctx context.Context) {
 			continue
 		}
 		if !rec.Discard && allUploaded(rec) {
-			continue
-		}
-		stale, ok := staleEpochs[rec.RunID]
-		if !ok {
-			stale = u.r.staleEpoch(rec.RunID)
-			staleEpochs[rec.RunID] = stale
-		}
-		if rec.Epoch == stale {
 			continue
 		}
 		done := true
@@ -281,9 +271,10 @@ func allUploaded(rec *snapshotRecord) bool {
 
 // markReported records that luxd has a snapshot's report; and so an
 // earlier snapshot record of the same placement (same epoch: a restarted
-// runner finished it again), whose report went through before the runner
-// could mark it. Other placements' records, and published artifacts'
-// (reported on their own), are theirs alone.
+// runner finished it again), whose report may have gone through before the
+// runner could mark it: Unsure, its ack was never read. Other placements'
+// records, and published artifacts' (reported on their own), are theirs
+// alone.
 func (r *Runner) markReported(snapID string) {
 	var runID string
 	var epoch int
@@ -293,9 +284,20 @@ func (r *Runner) markReported(snapID string) {
 	})
 	for id, rec := range r.snapshotRecords() {
 		if id != snapID && !rec.Reported && rec.Published == nil && rec.Checkpoint == nil && rec.RunID == runID && rec.Epoch == epoch {
-			r.updateRecord(id, func(rec *snapshotRecord) { rec.Reported = true })
+			r.updateRecord(id, func(rec *snapshotRecord) { rec.Unsure, rec.Reported = true, true })
 		}
 	}
+}
+
+// markUnacked is markReported without luxd's ack: a record not reported yet
+// is Unsure, saved first so that no reader sees it reported without that.
+func (r *Runner) markUnacked(snapID string) {
+	r.updateRecord(snapID, func(rec *snapshotRecord) {
+		if !rec.Reported {
+			rec.Unsure = true
+		}
+	})
+	r.markReported(snapID)
 }
 
 // snapshotAcked follows luxd's ack of a snapshot's report: its blobs are
@@ -363,21 +365,18 @@ func (u *uploader) upload(ctx context.Context, up pendingUpload) error {
 	return u.r.api.upload(ctx, up.BlobID, f, fi.Size())
 }
 
-// staleEpoch is the epoch of runID's placement that was fenced off on this
-// host, or -1.
-func (r *Runner) staleEpoch(runID string) int {
-	st, err := readRunState(r.runDir(runID))
-	if err != nil || !st.Stale {
-		return -1
-	}
-	return st.Epoch
-}
-
 // discard deletes the local copy of a Run's state: luxd says it resumed
 // elsewhere from an uploaded snapshot, its host TTL passed, or the disk
-// guard needs the space and S3 holds the copy.
+// guard needs the space and S3 holds the copy. An older placement stays only
+// if it is finishing and gcLoop can collect it later: not fenced off, its exit
+// time recorded. The Run's next epoch here waits for its last save.
 func (r *Runner) discard(ctx context.Context, runID string, beforeEpoch int) {
-	r.discardUnless(ctx, runID, func(p *placement) bool { return p.epoch >= beforeEpoch })
+	r.discardUnless(ctx, runID, func(p *placement) bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.epoch >= beforeEpoch ||
+			p.phase == "exited" && !p.stale && p.state != nil && p.state.LastExitAt != 0
+	})
 }
 
 // discardIdle is discard for a Run with no live placement here, checked
