@@ -156,6 +156,10 @@ func (s *Server) registerHost(ctx context.Context, tok *hostToken, h proto.Hello
 		if err := tx.QueryRow(ctx, `SELECT draining, drain_causes, registered_at IS NULL, state FROM hosts WHERE id = $1 FOR NO KEY UPDATE`, hostID).Scan(&wasDraining, &causes, &registering, &wasState); err != nil {
 			return err
 		}
+		// Terminated since the lookup above, while this waited for the row.
+		if wasState == "terminated" {
+			return errors.New("the host is terminated")
+		}
 		undrainOutdated := wasDraining && slices.Contains(causes, causeOutdated) && s.binariesMatch(h.Arch, h.RunnerSHA256, h.ShimSHA256)
 		if undrainOutdated {
 			causes = slices.DeleteFunc(causes, func(c string) bool { return c == causeOutdated })
