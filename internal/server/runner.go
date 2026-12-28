@@ -48,6 +48,10 @@ func (s *Server) serveBootstrap(w http.ResponseWriter, r *http.Request) error {
 	return err
 }
 
+// maxHostName is the longest host name, in bytes: any hostname fits (a DNS
+// name has at most 253), and so does launchName with a MaxPoolName pool name.
+const maxHostName = 255
+
 // registerHost records a runner's hello: creates the host row on first
 // contact, refreshes it otherwise, and reconciles which placements it should
 // still be running. A host's name belongs to the token that registered it
@@ -59,6 +63,9 @@ func (s *Server) registerHost(ctx context.Context, tok *hostToken, h proto.Hello
 	}
 	if h.Name == "" {
 		return proto.Welcome{}, errors.New("runner has no name")
+	}
+	if len(h.Name) > maxHostName {
+		return proto.Welcome{}, fmt.Errorf("the runner's name is longer than %d bytes", maxHostName)
 	}
 	labels := map[string]string{}
 	for k, v := range tok.Labels {

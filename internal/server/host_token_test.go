@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -175,6 +176,34 @@ func TestRefusedHelloIsLogged(t *testing.T) {
 		`"a\nb`+strings.Repeat("x", 61)+`"`, proto.Version+1, proto.Version)
 	if _, got, _ := strings.Cut(logs.String(), " "); got != want { // after the time
 		t.Errorf("logged %q, want %q", got, want)
+	}
+}
+
+// A name of 255 bytes registers. One of 256 is refused over both transports
+// before any other reason, whose text would hold the name.
+func TestHostNameHasAMaximumLength(t *testing.T) {
+	s, ctx, toks := hostTokens(t)
+	url, _, _ := runnerWSServer(t, s)
+	// same1 is a launched host's token, which registers no other name.
+	execSQL(t, s, ctx, `INSERT INTO hosts (id, name, pool_id, state, token_id, provision_requested_at) VALUES
+		('l1', 'l1', 'default', 'ready', 'same1', now())`)
+	longest := "x" + strings.Repeat("é", 127) // bytes count, not characters
+	registerAs(t, s, ctx, toks["same2"], longest, "")
+
+	const why = "the runner's name is longer than 255 bytes"
+	hello := proto.Hello{Name: longest + "x", ProtocolVersion: proto.Version}
+	for _, tok := range []string{"same1", "same2"} {
+		var closed websocket.CloseError
+		if err := closedHello(t, ctx, url, tok, hello); !errors.As(err, &closed) || closed.Reason != why {
+			t.Errorf("%s: closed with %v, want %q", tok, err, why)
+		}
+		w := pollHello(s, tok, hello)
+		if w.Code != http.StatusBadRequest || strings.TrimSpace(w.Body.String()) != `{"error":{"code":"rejected","message":"`+why+`"}}` {
+			t.Errorf("%s by poll: %d %s, want %q", tok, w.Code, w.Body, why)
+		}
+	}
+	if n := queryOne[int](t, s, `SELECT count(*) FROM hosts`); n != 2 {
+		t.Errorf("%d hosts, want the 2 from before", n)
 	}
 }
 
