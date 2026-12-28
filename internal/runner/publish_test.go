@@ -302,33 +302,34 @@ func TestUploaderTakesSnapshotsFirst(t *testing.T) {
 	}
 }
 
-// One pass uploads only what is pending for a live placement: a fenced-off
-// placement's blob is not uploaded, a done record is kept, a discarded done
-// record is removed. Stale is per Run: runA's fence does not touch runB.
-func TestUploaderPassSkipsOnlyWhatIsDoneOrStale(t *testing.T) {
+// One pass uploads all that is reported and pending, a fenced-off epoch's
+// too; an unreported record is left alone, a done record is kept, a
+// discarded done record is removed.
+func TestUploaderPassSkipsOnlyWhatIsDoneOrUnreported(t *testing.T) {
 	f := newFinishFixture(t)
 	f.serveUploads(t)
 	if err := writeRunState(f.r.runDir("runA"), &runState{RunID: "runA", Epoch: 1, Stale: true}); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
-		id, run       string
-		done, discard bool
+		id, run                 string
+		reported, done, discard bool
 	}{
-		{"a-stale", "runA", false, false}, {"b-pending", "runB", false, false},
-		{"c-done", "runB", true, false}, {"d-discarded", "runB", true, true},
+		{"a-stale", "runA", true, false, false}, {"b-pending", "runB", true, false, false},
+		{"c-done", "runB", true, true, false}, {"d-discarded", "runB", true, true, true},
+		{"e-unreported", "runA", false, false, false},
 	} {
 		blob := f.r.blobPath(c.id)
 		if err := os.WriteFile(blob, []byte(c.id), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := f.r.saveSnapshotRecord(c.id, &snapshotRecord{RunID: c.run, Epoch: 1, Reported: true, Discard: c.discard,
+		if err := f.r.saveSnapshotRecord(c.id, &snapshotRecord{RunID: c.run, Epoch: 1, Reported: c.reported, Discard: c.discard,
 			Uploads: []pendingUpload{{BlobID: c.id, Path: blob, Size: int64(len(c.id)), Done: c.done}}}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	f.r.uploads.pass(context.Background())
-	if want := []string{"b-pending"}; !slices.Equal(f.uploaded, want) {
+	if want := []string{"a-stale", "b-pending"}; !slices.Equal(f.uploaded, want) {
 		t.Fatalf("uploaded %v, want %v", f.uploaded, want)
 	}
 	if _, err := os.Stat(f.r.recordPath("d-discarded")); !os.IsNotExist(err) {
@@ -336,6 +337,9 @@ func TestUploaderPassSkipsOnlyWhatIsDoneOrStale(t *testing.T) {
 	}
 	if _, err := os.Stat(f.r.recordPath("c-done")); err != nil {
 		t.Fatalf("done record removed: %v", err)
+	}
+	if _, err := os.Stat(f.r.blobPath("e-unreported")); err != nil {
+		t.Fatalf("unreported record's blob removed: %v", err)
 	}
 }
 

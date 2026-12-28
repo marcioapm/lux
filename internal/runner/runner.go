@@ -458,7 +458,7 @@ func (r *Runner) onWelcome(ctx context.Context, w proto.Welcome) {
 	for _, p := range r.placements {
 		// A finishing placement luxd no longer lists was reported or lost
 		// meanwhile (a lost one's next report is nacked stale): fencing it
-		// here would skip the upload of a snapshot luxd recorded.
+		// here would leave its container behind and its end unsaved.
 		if p.liveState() == "" || p.finishing() {
 			continue
 		}
@@ -636,7 +636,7 @@ func (r *Runner) assign(ctx context.Context, a proto.Assign) {
 		// p touches nothing of the Run's until old is done (waitPrevious).
 		// An old one whose workload may still run is one luxd gave up on:
 		// fenced and killed. A finishing one is not fenced, as in
-		// onWelcome: a snapshot luxd acked is the Run's and must upload.
+		// onWelcome: it still removes its container and saves its end.
 		// One still exporting has sent no snapshot.done, which luxd would
 		// refuse (it assigns over a placement only once lost) or already
 		// holds (a re-export after a restart): the export is abandoned. A
