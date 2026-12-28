@@ -822,7 +822,7 @@ curl -fsS https://luxd.example/runner/v1/bootstrap.sh | sudo env \
 
 | Flag | Default | |
 | --- | --- | --- |
-| `--name` | hostname | Unique within the tenant. |
+| `--name` | hostname | Unique within the tenant. At most 255 bytes. |
 | `--data-dir` | `/var/lib/lux` | Run state and local snapshot copies. |
 | `--shim` | `/usr/local/bin/lux-shim` | The shim binary to mount into containers. |
 | `--label k=v` | | Host labels, matched by `placement.requires` and `prefers`. Also `LUX_LABELS=k=v,…`. |
