@@ -181,10 +181,6 @@ func (u *uploader) loop(ctx context.Context) {
 }
 
 func (u *uploader) pass(ctx context.Context) {
-	// A Run's state.json is read once per pass, and only for records with
-	// something to upload: a Run keeps up to maxPublished records besides
-	// its snapshots', long after their uploads finished.
-	staleEpochs := map[string]int{}
 	records := u.r.snapshotRecords()
 	for _, snapID := range uploadOrder(records) {
 		rec := records[snapID]
@@ -192,7 +188,9 @@ func (u *uploader) pass(ctx context.Context) {
 		// not know the blobs (and answers 404). A record that will never be
 		// reported (its placement was fenced off, or a later placement of
 		// the Run on this host replaced it) has nothing to upload: its
-		// files go once its Run's local copy is discarded.
+		// files go once its Run's local copy is discarded. A reported one
+		// uploads even if its epoch was fenced off since: luxd takes an
+		// older epoch's blobs from their host.
 		if !rec.Reported {
 			if rec.Discard && u.r.unreportable(rec) {
 				removeSnapshotFiles(u.r, snapID, rec)
@@ -200,14 +198,6 @@ func (u *uploader) pass(ctx context.Context) {
 			continue
 		}
 		if !rec.Discard && allUploaded(rec) {
-			continue
-		}
-		stale, ok := staleEpochs[rec.RunID]
-		if !ok {
-			stale = u.r.staleEpoch(rec.RunID)
-			staleEpochs[rec.RunID] = stale
-		}
-		if rec.Epoch == stale {
 			continue
 		}
 		done := true
@@ -373,16 +363,6 @@ func (u *uploader) upload(ctx context.Context, up pendingUpload) error {
 		return err
 	}
 	return u.r.api.upload(ctx, up.BlobID, f, fi.Size())
-}
-
-// staleEpoch is the epoch of runID's placement that was fenced off on this
-// host, or -1.
-func (r *Runner) staleEpoch(runID string) int {
-	st, err := readRunState(r.runDir(runID))
-	if err != nil || !st.Stale {
-		return -1
-	}
-	return st.Epoch
 }
 
 // discard deletes the local copy of a Run's state: luxd says it resumed

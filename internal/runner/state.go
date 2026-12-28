@@ -47,7 +47,8 @@ type runState struct {
 	// reported, and its container and workload volumes must be removed
 	// before its end is: luxd frees its disk at that report.
 	ReleasePending bool `json:"releasePending,omitempty"`
-	// Stale: luxd fenced this placement off; do not report or upload.
+	// Stale: luxd fenced this placement off; do not report. Snapshots
+	// already reported still upload.
 	Stale bool `json:"stale,omitempty"`
 	// Egress, as applied: re-applied when a restarted runner re-adopts a
 	// running container (the nftables table starts empty). Unrestricted

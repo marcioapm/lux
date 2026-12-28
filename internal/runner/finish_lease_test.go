@@ -496,7 +496,7 @@ func TestFencedFinishingPlacementHasNoLease(t *testing.T) {
 
 // luxd's welcome after a reconnect no longer lists a finishing placement
 // it has already recorded: the runner lets it finish rather than fence it
-// off, which would skip uploading the snapshot luxd recorded.
+// off, which would leave its container behind.
 func TestWelcomeDoesNotFenceAFinishingPlacement(t *testing.T) {
 	f := newFinishFixture(t)
 	f.p.setPhase("exited")

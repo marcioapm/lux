@@ -349,8 +349,8 @@ func TestSnapshotObservationNackLeavesSuccessorStateAlone(t *testing.T) {
 	if err != nil || string(after) != string(before) {
 		t.Fatalf("delayed telemetry NACK changed successor state: before %s; after %s; err %v", before, after, err)
 	}
-	if f.p.isStale() || f.r.staleEpoch("run1") == 1 {
-		t.Error("telemetry NACK fenced epoch 1 or blocked its pending blobs")
+	if f.p.isStale() {
+		t.Error("telemetry NACK fenced epoch 1")
 	}
 	if killed, _ := os.ReadFile(f.bin + ".killed"); len(killed) != 0 {
 		t.Errorf("telemetry NACK killed a container: %s", killed)
@@ -486,8 +486,8 @@ func TestAckedSnapshotUploadsAcrossTheHandover(t *testing.T) {
 			} else {
 				f.waitLease(t, 2, "starting")
 			}
-			if f.r.staleEpoch("run1") == 1 {
-				t.Error("epoch 1's acked snapshot is skipped by the uploader")
+			if f.p.isStale() {
+				t.Error("the assignment fenced the finishing epoch 1")
 			}
 			f.wantUploaded(t)
 			if !stop {
