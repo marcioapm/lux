@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/marcioapm/lux/internal/ids"
 	"github.com/marcioapm/lux/internal/proto"
@@ -178,6 +180,28 @@ func TestRefusedHelloIsLogged(t *testing.T) {
 	}
 }
 
+// A name of 255 bytes registers. One of 256 is refused over both transports,
+// with a text that does not hold it.
+func TestHostNameHasAMaximumLength(t *testing.T) {
+	s, ctx, toks := hostTokens(t)
+	url, _, _ := runnerWSServer(t, s)
+	// same1 is a launched host's token, which registers no other name.
+	execSQL(t, s, ctx, `INSERT INTO hosts (id, name, pool_id, state, token_id, provision_requested_at) VALUES
+		('l1', 'l1', 'default', 'ready', 'same1', now())`)
+	longest := "x" + strings.Repeat("é", 127) // bytes count, not characters
+	registerAs(t, s, ctx, toks["same2"], longest, "")
+
+	const why = "the runner's name is longer than 255 bytes"
+	hello := proto.Hello{Name: longest + "x", ProtocolVersion: proto.Version}
+	var closed websocket.CloseError
+	if err := closedHello(t, ctx, url, "same1", hello); !errors.As(err, &closed) || closed.Reason != why {
+		t.Errorf("closed with %v, want %q", err, why)
+	}
+	if w := pollHello(s, "same1", hello); w.Code != http.StatusBadRequest || strings.TrimSpace(w.Body.String()) != `{"error":{"code":"rejected","message":"`+why+`"}}` {
+		t.Errorf("by poll: %d %s, want %q", w.Code, w.Body, why)
+	}
+}
+
 // Another token of the scope and pool is refused in every state a host can
 // be in, static or launched by luxd; its own is accepted again, from lost too.
 func TestHostKeepsItsTokenInEveryState(t *testing.T) {
@@ -227,6 +251,43 @@ func TestLaunchedHostsTokenRegistersNoOther(t *testing.T) {
 
 	if a, b := registerAs(t, s, ctx, toks["same2"], "s1", ""), registerAs(t, s, ctx, toks["same2"], "s2", ""); a == b {
 		t.Errorf("two static hosts are both %s", a)
+	}
+}
+
+// A hello that found its host and waits for the row while a termination
+// commits is refused, and the host stays terminated. The runner's next hello
+// makes a static host anew.
+func TestHelloDoesNotReviveATerminatedHost(t *testing.T) {
+	s, ctx, toks := hostTokens(t)
+	execSQL(t, s, ctx, `INSERT INTO hosts (id, name, pool_id, state, token_id, provision_requested_at) VALUES
+		('l1', 'launched', 'default', 'provisioning', 'same1', now())`)
+	for tok, name := range map[string]string{"same1": "launched", "same2": "static"} {
+		id := registerAs(t, s, ctx, toks[tok], name, "")
+		h := hold(t, ctx, s, lockRow("hosts", id, "FOR NO KEY UPDATE"))
+		xid := xidOf(t, ctx, s, h)
+		hello := make(chan error, 1)
+		go func() {
+			_, err := s.registerHost(ctx, toks[tok], proto.Hello{Name: name, ProtocolVersion: proto.Version})
+			hello <- err
+		}()
+		waitWaitingOn(t, s, xid)
+		h.release <- func(tx pgx.Tx) error { return s.markTerminatedTx(ctx, tx, id, "test") }
+		if err := <-h.done; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-hello; err == nil || err.Error() != "the host is terminated" {
+			t.Errorf("%s: %v, want refused as terminated", name, err)
+		}
+		if got := queryOne[string](t, s, `SELECT concat_ws(' ', state, terminated_at IS NOT NULL,
+				(SELECT string_agg(type, ' ' ORDER BY id) FROM host_events WHERE host_id = h.id))
+			FROM hosts h WHERE id = $1`, id); got != "terminated t host.registered host.ready host.terminated" {
+			t.Errorf("%s after: %s", name, got)
+		}
+	}
+
+	registerAs(t, s, ctx, toks["same2"], "static", "")
+	if got := queryOne[string](t, s, `SELECT string_agg(state, ' ' ORDER BY created_at) FROM hosts WHERE name = 'static'`); got != "terminated ready" {
+		t.Errorf("the static host's rows after its next hello: %s", got)
 	}
 }
 

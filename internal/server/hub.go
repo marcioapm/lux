@@ -304,7 +304,7 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 		// removal deletes only its own entry, no longer this one.
 		go old.ws.Close(websocket.StatusPolicyViolation, "replaced by a new connection")
 	}
-	s.log.Info("runner connected", "host", c.hostID, "name", hello.Labels["name"])
+	s.log.Info("runner connected", "host", c.hostID, "name", hello.Name)
 	defer func() {
 		s.hub.mu.Lock()
 		if s.hub.conns[c.hostID] == c {
