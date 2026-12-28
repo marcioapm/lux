@@ -878,6 +878,8 @@ func (p *placement) reportSnapshot(ctx, exportCtx context.Context, exit *exitRec
 	}
 	if err != nil {
 		p.logf("snapshot failed", "err", err)
+		// Here too luxd may hold the epoch's earlier snapshot.
+		p.r.markReported(p.state.VolumesSnapshot)
 		sd = &proto.SnapshotDone{Error: err.Error(), OutputSeq: exit.OutputSeq}
 	}
 	var ack proto.Ack
@@ -885,7 +887,12 @@ func (p *placement) reportSnapshot(ctx, exportCtx context.Context, exit *exitRec
 		if ack, err = p.reportAck(ctx, proto.MsgSnapshotDone, sd); err == nil {
 			break
 		}
-		if p.isStale() || ctx.Err() != nil {
+		if p.isStale() {
+			// Never reported again: what luxd may hold of the epoch uploads.
+			p.r.markReported(sd.Manifest.SnapshotID)
+			return false
+		}
+		if ctx.Err() != nil {
 			return false
 		}
 		time.Sleep(time.Second)
