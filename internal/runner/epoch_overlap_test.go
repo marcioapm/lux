@@ -599,6 +599,69 @@ func TestAbandonedExportIsCollected(t *testing.T) {
 	}
 }
 
+// restartUnacked has epoch 1 finish and its runner restart once luxd has its
+// snapshot, the ack lost or (acked) read just before. It returns that
+// snapshot's record; f.p is then the restarted runner's placement, as
+// readopt makes it, and its export blocks again.
+func (f *finishFixture) restartUnacked(t *testing.T, acked bool) *snapshotRecord {
+	t.Helper()
+	f.holdReports(1)
+	f.release()
+	ctx, crash := context.WithCancel(context.Background())
+	defer crash()
+	f.exitedAsSupervised(ctx)
+	f.waitHeld(t)
+	crash()
+	mustEnd(t, f.p, "the first runner's finish never ended")
+	f.takeHeld(true)
+	st, err := readRunState(f.p.dir)
+	if err != nil || st.Phase != "exited" {
+		t.Fatalf("run state %+v (%v), want exited", st, err)
+	}
+	if acked {
+		f.r.snapshotAcked(st.VolumesSnapshot, proto.Ack{})
+	}
+	rec := f.r.snapshotRecords()[st.VolumesSnapshot]
+	if rec == nil || rec.Reported != acked || len(rec.Uploads) == 0 {
+		t.Fatalf("snapshot record %+v, want blobs to upload, reported %v", rec, acked)
+	}
+	for _, file := range []string{".release", ".exporting"} {
+		if err := os.Remove(f.bin + file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.p = &placement{r: f.r, runID: "run1", tenantID: "t1", epoch: 1, dir: f.p.dir, state: st,
+		assign: &proto.Assign{}, done: make(chan struct{})}
+	f.r.mu.Lock()
+	f.r.placements["run1"] = f.p
+	f.r.mu.Unlock()
+	return rec
+}
+
+// wantUploadedOnceCollected waits for the Run's local copy to be collected,
+// and requires rec's blobs to be here until an upload pass, and then
+// uploaded and deleted.
+func (f *finishFixture) wantUploadedOnceCollected(t *testing.T, rec *snapshotRecord) {
+	t.Helper()
+	f.waitCollected(t)
+	for _, up := range rec.Uploads {
+		if _, err := os.Stat(up.Path); err != nil {
+			t.Errorf("blob %s was deleted before its upload: %v", up.BlobID, err)
+		}
+	}
+	f.r.uploads.pass(context.Background())
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, up := range rec.Uploads {
+		if !slices.Contains(f.uploaded, up.BlobID) {
+			t.Errorf("blob %s was not uploaded; uploaded %v", up.BlobID, f.uploaded)
+		}
+		if _, err := os.Stat(up.Path); !os.IsNotExist(err) {
+			t.Errorf("blob %s is still here after its upload (%v)", up.BlobID, err)
+		}
+	}
+}
+
 // An export abandoned after a runner restart can be a second one: luxd has
 // the epoch's first snapshot, its ack read or not. That one's blobs are
 // deleted only once uploaded, though the Run's directory goes before.
@@ -607,56 +670,80 @@ func TestAbandonedReexportKeepsTheFirstSnapshot(t *testing.T) {
 		t.Run(map[bool]string{false: "ack lost", true: "ack read"}[acked], func(t *testing.T) {
 			f := newFinishFixture(t)
 			f.serveUploads(t)
-			f.holdReports(1)
-			f.release()
-			ctx, crash := context.WithCancel(context.Background())
-			defer crash()
-			f.exitedAsSupervised(ctx)
-			f.waitHeld(t)
-			crash()
-			mustEnd(t, f.p, "the first runner's finish never ended")
-			f.takeHeld(true)
-			st, err := readRunState(f.p.dir)
-			if err != nil || st.Phase != "exited" {
-				t.Fatalf("run state %+v (%v), want exited", st, err)
-			}
-			if acked {
-				f.r.snapshotAcked(st.VolumesSnapshot, proto.Ack{})
-			}
-			rec := f.r.snapshotRecords()[st.VolumesSnapshot]
-			if rec == nil || rec.Reported != acked || len(rec.Uploads) == 0 {
-				t.Fatalf("snapshot record %+v, want blobs to upload, reported %v", rec, acked)
-			}
-
-			// The restarted runner's placement, as readopt makes it; its
-			// export blocks again.
-			for _, file := range []string{".release", ".exporting"} {
-				if err := os.Remove(f.bin + file); err != nil {
-					t.Fatal(err)
-				}
-			}
-			f.p = &placement{r: f.r, runID: "run1", tenantID: "t1", epoch: 1, dir: f.p.dir, state: st,
-				assign: &proto.Assign{}, done: make(chan struct{})}
-			f.r.mu.Lock()
-			f.r.placements["run1"] = f.p
-			f.r.mu.Unlock()
+			rec := f.restartUnacked(t, acked)
 			f.abandonExport(t)
+			f.wantUploadedOnceCollected(t, rec)
+		})
+	}
+}
 
-			f.waitCollected(t)
-			for _, up := range rec.Uploads {
-				if _, err := os.Stat(up.Path); err != nil {
-					t.Errorf("blob %s was deleted before its upload: %v", up.BlobID, err)
-				}
+// A second export that fails, or whose epoch is fenced off meanwhile, leaves
+// the epoch's first snapshot, which luxd has, to upload.
+func TestFailedReexportKeepsTheFirstSnapshot(t *testing.T) {
+	for _, fenced := range []bool{false, true} {
+		t.Run(map[bool]string{false: "the export fails", true: "fenced while it exports"}[fenced], func(t *testing.T) {
+			f := newFinishFixture(t)
+			f.serveUploads(t)
+			rec := f.restartUnacked(t, false)
+			if fenced {
+				f.holdReports(1)
+				f.exitedAsSupervised(context.Background())
+				f.waitFile(t, f.bin+".exporting")
+				f.sendEpoch1Report(t)
+				f.nackHeld()
+				waitFor(t, "the stale answer fenced nothing", f.p.isStale)
+				f.release()
+			} else {
+				writeFile(t, f.bin+".failexport", "")
+				f.exitedAsSupervised(context.Background())
+			}
+			mustEnd(t, f.p, "the second finish never ended")
+			f.wantRunState(t, 1, fenced)
+			f.wantUploadedOnceCollected(t, rec)
+		})
+	}
+}
+
+// Once a second export failed or was abandoned, a 404 for the blobs of the
+// epoch's first snapshot is no sign that S3 held them unless luxd acked it:
+// the disk guard keeps the volumes, and the host TTL collects them.
+func TestFailedReexportIsNotReclaimable(t *testing.T) {
+	for _, c := range []struct {
+		name             string
+		abandoned, acked bool
+	}{
+		{"failed, ack lost", false, false}, {"failed, ack read", false, true},
+		{"abandoned, ack lost", true, false}, {"abandoned, ack read", true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFinishFixture(t)
+			srv := httptest.NewServer(http.NotFoundHandler())
+			t.Cleanup(srv.Close)
+			f.r.api = newAPI(srv.URL, "token", "h1")
+			rec := f.restartUnacked(t, c.acked)
+			if c.abandoned {
+				f.abandonExport(t)
+			} else {
+				writeFile(t, f.bin+".failexport", "")
+				f.exitedAsSupervised(context.Background())
+				mustEnd(t, f.p, "the second finish never ended")
 			}
 			f.r.uploads.pass(context.Background())
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			for _, up := range rec.Uploads {
-				if !slices.Contains(f.uploaded, up.BlobID) {
-					t.Errorf("blob %s was not uploaded; uploaded %v", up.BlobID, f.uploaded)
+			for id, rec := range f.r.snapshotRecords() {
+				if !rec.Reported || !allUploaded(rec) {
+					t.Fatalf("snapshot %s's record %+v, want it reported and its uploads done", id, rec)
 				}
+			}
+			if got := f.r.localCopies(); len(got) != 1 || got[0].reclaimable != c.acked {
+				t.Errorf("copies %+v, want run1 reclaimable %v", got, c.acked)
+			}
+			if got := f.r.localSnapshots(); len(got) != 1 || got[0].RunID != "run1" {
+				t.Errorf("heartbeats list %+v, want run1's copy", got)
+			}
+			f.waitCollected(t)
+			for _, up := range rec.Uploads {
 				if _, err := os.Stat(up.Path); !os.IsNotExist(err) {
-					t.Errorf("blob %s is still here after its upload (%v)", up.BlobID, err)
+					t.Errorf("blob %s was not collected (%v)", up.BlobID, err)
 				}
 			}
 		})

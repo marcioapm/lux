@@ -155,6 +155,10 @@ type snapshotRecord struct {
 	// that, luxd answers an upload with 404 (it does not know the blob
 	// yet), which must not count as done.
 	Reported bool `json:"reported,omitempty"`
+	// Unsure: marked reported without luxd's ack, so an upload answered 404
+	// may mean that luxd never knew the snapshot. The disk guard keeps the
+	// volumes it is of.
+	Unsure bool `json:"unsure,omitempty"`
 	// Published, on a published artifact's record (named by its artifact
 	// id): the report, once its one blob is written.
 	Published  *proto.ArtifactPublished `json:"published,omitempty"`
