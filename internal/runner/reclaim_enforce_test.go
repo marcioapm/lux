@@ -378,6 +378,9 @@ func TestReclaimOverridesStoppingAndIgnoresLuxd(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.requestStop(g.ctx, "stop")
+	if got := p.liveState(); got != "stopping" {
+		t.Fatalf("live state %q after an ordinary stop, want stopping", got)
+	}
 	eventually(t, "the ordinary stop did not reach the shim", func() bool { return len(shim.stops()) == 1 })
 	if s := shim.stops()[0].m; s.KillAtUnixMs != 0 || s.Reason != "stop" {
 		t.Fatalf("ordinary stop %+v", s)

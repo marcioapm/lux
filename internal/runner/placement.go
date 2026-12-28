@@ -201,7 +201,7 @@ func (p *placement) finishing() bool {
 
 // markStale fences the placement off: it reports nothing more, and writes
 // nothing more under p.dir, which the Run's next placement here owns. The
-// fence itself is recorded once, before that placement starts.
+// fence itself is recorded once, unless the placement is done.
 func (p *placement) markStale() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -221,9 +221,10 @@ func (p *placement) markStale() {
 }
 
 // saveStateLocked persists the run state, unless the placement is fenced
-// off: then the Run's next placement here owns p.dir. p.mu must be held.
+// off or done: then the Run's next placement here owns p.dir. p.mu must be
+// held.
 func (p *placement) saveStateLocked() error {
-	if p.stale || p.state == nil {
+	if p.stale || p.phase == "done" || p.state == nil {
 		return nil
 	}
 	p.r.diskChanged()
@@ -864,6 +865,14 @@ func (p *placement) reportSnapshot(ctx, exportCtx context.Context, exit *exitRec
 	p.mu.Unlock()
 	if err != nil && exportCtx.Err() != nil {
 		p.logf("snapshot abandoned: the Run's next epoch was assigned here", "err", err)
+		// Never reported, so gcLoop may collect the local copy. luxd may hold
+		// an earlier snapshot of the epoch, its ack lost in a runner restart:
+		// that one still uploads (404, and dropped, if luxd does not know it).
+		p.r.markReported(p.state.VolumesSnapshot)
+		p.mu.Lock()
+		p.state.Phase = "reported"
+		_ = p.saveStateLocked()
+		p.mu.Unlock()
 		p.setPhase("done")
 		return false
 	}
@@ -1424,6 +1433,11 @@ func (p *placement) requestStop(ctx context.Context, reason string) {
 		p.stopWhy = reason
 	}
 	phase := p.phase
+	if phase == "running" {
+		// Under the same lock as the check: finish may end the placement.
+		p.phase = "stopping"
+		p.r.diskChanged()
+	}
 	if reason == stopSpotReclaim {
 		// Persisted with the stop reason, before anything is signalled.
 		p.fixReclaimLocked()
@@ -1442,7 +1456,6 @@ func (p *placement) requestStop(ctx context.Context, reason string) {
 		// a running one is signalled now, and the container dies at the
 		// first notice's deadline whatever else happens.
 		if phase == "running" {
-			p.setPhase("stopping")
 			go p.report(ctx, proto.MsgStatus, proto.Status{State: "stopping"})
 		}
 		p.reclaim(ctx)
@@ -1450,7 +1463,6 @@ func (p *placement) requestStop(ctx context.Context, reason string) {
 	}
 	switch {
 	case phase == "running":
-		p.setPhase("stopping")
 		go p.report(ctx, proto.MsgStatus, proto.Status{State: "stopping"})
 		p.sendStop(ctx, reason)
 	case phase == "stopping" && reason == "preempt":
