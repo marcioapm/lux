@@ -696,7 +696,9 @@ reach S3 in the background:
    which the runner removes once the stop is reported), so a resume there
    moves nothing: it starts a new container on those volumes, as another
    host would on restored ones. It deletes the copy when:
-   - luxd tells it the Run now runs elsewhere (from S3), or
+   - luxd tells it the Run now runs elsewhere (from S3), unless the
+     Run's placement here is still finishing and luxd has not fenced it
+     off, or
    - the copy is older than the runner's `--host-ttl` (default 24h).
 
    A copy is never deleted before its upload finished.
