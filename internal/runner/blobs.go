@@ -355,9 +355,10 @@ func (u *uploader) upload(ctx context.Context, up pendingUpload) error {
 
 // discard deletes the local copy of a Run's state: luxd says it resumed
 // elsewhere from an uploaded snapshot, its host TTL passed, or the disk
-// guard needs the space and S3 holds the copy.
+// guard needs the space and S3 holds the copy. A finishing placement stays:
+// the Run's next epoch here waits for its last save. gcLoop collects it.
 func (r *Runner) discard(ctx context.Context, runID string, beforeEpoch int) {
-	r.discardUnless(ctx, runID, func(p *placement) bool { return p.epoch >= beforeEpoch })
+	r.discardUnless(ctx, runID, func(p *placement) bool { return p.epoch >= beforeEpoch || p.finishing() })
 }
 
 // discardIdle is discard for a Run with no live placement here, checked
